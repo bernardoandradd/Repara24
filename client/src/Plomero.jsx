@@ -1,8 +1,17 @@
 import { useEffect, useState } from 'react';
 import { api, mxn, STATUS_LABEL } from './api.js';
 import MapView from './MapView.jsx';
+import { LoadingState, useToast } from './Toast.jsx';
 
-export default function Plomero({ boot, plumberId, setPlumberId }) {
+export default function Plomero({ boot }) {
+  const toast = useToast();
+  const [session, setSession] = useState(null);
+  const [mode, setMode] = useState('login');
+  const [phone, setPhone] = useState('');
+  const [pin, setPin] = useState('');
+  const [register, setRegister] = useState({
+    name: '', phone: '', pin: '', clabe: '', zone: 'Zibatá', bio: '', ine: null, photo: null,
+  });
   const [tab, setTab] = useState('radar');
   const [radar, setRadar] = useState(null);
   const [wallet, setWallet] = useState(null);
@@ -16,50 +25,82 @@ export default function Plomero({ boot, plumberId, setPlumberId }) {
   const [changePhoto, setChangePhoto] = useState(null);
   const [stars, setStars] = useState(5);
   const [comment, setComment] = useState('');
-  const [profile, setProfile] = useState({ name: '', clabe: '', radius_km: 10, zone: '', bio: '' });
+  const [profile, setProfile] = useState({ name: '', phone: '', clabe: '', radius_km: 10, zone: '', bio: '', pin: '' });
 
-  const plumber = radar?.plumber || boot.plumbers.find((p) => p.id === plumberId);
+  const plumberId = session?.plumber?.id;
+  const plumber = radar?.plumber || session?.plumber;
+
+  async function loadSession() {
+    const next = await api('/api/plumbers/session');
+    setSession(next);
+    return next;
+  }
 
   async function refresh() {
-    const data = await api(`/api/plumber/radar?plumber_id=${plumberId}`);
-    setRadar(data);
+    if (!plumberId) return;
+    const [data, me] = await Promise.all([
+      api('/api/plumber/radar'),
+      api('/api/plumbers/me'),
+    ]);
+    setRadar({ ...data, plumber: { ...data.plumber, ...me } });
     setProfile({
-      name: data.plumber.name || '',
-      clabe: data.plumber.clabe || '',
-      radius_km: data.plumber.radius_km || 10,
-      zone: data.plumber.zone || '',
-      bio: data.plumber.bio || '',
+      name: me.name || '',
+      phone: me.phone || '',
+      clabe: me.clabe || '',
+      radius_km: me.radius_km || 10,
+      zone: me.zone || '',
+      bio: me.bio || '',
+      pin: '',
     });
     if (selected?.id) {
       const job = await api(`/api/jobs/${selected.id}?role=plumber`);
       setSelected(job);
-      if (job.chat_unlocked) setMessages(await api(`/api/jobs/${job.id}/messages`));
+      if (job.chat_unlocked) setMessages(await api(`/api/jobs/${job.id}/messages?role=plumber`));
     }
     if (tab === 'wallet') setWallet(await api(`/api/plumber/${plumberId}/wallet`));
   }
 
   useEffect(() => {
-    setSelected(null);
-    refresh().catch((err) => setError(err.message));
-  }, [plumberId]);
+    loadSession().catch((err) => {
+      setError(err.message);
+      toast.error(err.message);
+    });
+  }, []);
 
   useEffect(() => {
+    if (!session?.authenticated) return undefined;
+    setSelected(null);
+    refresh().catch((err) => {
+      setError(err.message);
+      toast.error(err.message);
+    });
+  }, [session?.authenticated, plumberId]);
+
+  useEffect(() => {
+    if (!session?.authenticated) return undefined;
     const timer = setInterval(() => refresh().catch(() => {}), 2500);
     return () => clearInterval(timer);
-  }, [plumberId, selected?.id, tab]);
+  }, [session?.authenticated, selected?.id, tab, plumberId]);
 
   useEffect(() => {
-    if (tab === 'wallet') api(`/api/plumber/${plumberId}/wallet`).then(setWallet).catch((err) => setError(err.message));
+    if (tab === 'wallet' && plumberId) {
+      api(`/api/plumber/${plumberId}/wallet`).then(setWallet).catch((err) => {
+        setError(err.message);
+        toast.error(err.message);
+      });
+    }
   }, [tab, plumberId]);
 
-  async function run(action) {
+  async function run(action, ok) {
     setBusy(true);
     setError('');
     try {
       await action();
       await refresh();
+      if (ok) toast.success(ok);
     } catch (err) {
       setError(err.message);
+      toast.error(err.message);
     } finally {
       setBusy(false);
     }
@@ -69,10 +110,112 @@ export default function Plomero({ boot, plumberId, setPlumberId }) {
     const job = await api(`/api/jobs/${id}?role=plumber`);
     setSelected(job);
     setTab('radar');
-    if (job.chat_unlocked) setMessages(await api(`/api/jobs/${id}/messages`));
+    if (job.chat_unlocked) setMessages(await api(`/api/jobs/${id}/messages?role=plumber`));
   }
 
-  if (!plumber) return <main className="page"><p>Cargando perfil…</p></main>;
+  async function login(event) {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await api('/api/plumbers/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone, pin }),
+      });
+      setPin('');
+      await loadSession();
+      toast.success('Listo, ya estás en ruta.');
+    } catch (err) {
+      setError(err.message);
+      toast.error(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitRegister(event) {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      if (!register.ine) throw new Error('Sube foto de tu INE.');
+      const form = new FormData();
+      form.append('name', register.name);
+      form.append('phone', register.phone);
+      form.append('pin', register.pin);
+      form.append('clabe', register.clabe);
+      form.append('zone', register.zone);
+      form.append('bio', register.bio);
+      form.append('lat', boot.map_center.lat);
+      form.append('lng', boot.map_center.lng);
+      form.append('ine', register.ine);
+      if (register.photo) form.append('photo', register.photo);
+      await api('/api/plumber/register', { method: 'POST', body: form });
+      await loadSession();
+      toast.success('Registro enviado. El operador revisará tu INE y CLABE.');
+    } catch (err) {
+      setError(err.message);
+      toast.error(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function logout() {
+    await api('/api/plumbers/logout', { method: 'POST' });
+    setRadar(null);
+    setWallet(null);
+    setSelected(null);
+    await loadSession();
+    toast.success('Sesión cerrada.');
+  }
+
+  if (!session) return <main className="page"><LoadingState label="Revisando tu sesión…" /></main>;
+
+  if (!session.authenticated) {
+    return (
+      <main className="page">
+        <section className="login-card card stack">
+          <p className="eyebrow">App del plomero</p>
+          <h1 className="display">{mode === 'login' ? 'Entra con tu PIN' : 'Regístrate en 1 minuto'}</h1>
+          {mode === 'login' ? (
+            <form className="stack" onSubmit={login}>
+              <p className="muted">Usa el teléfono de tu perfil y tu PIN de 4 dígitos.</p>
+              <label>Teléfono
+                <input value={phone} onChange={(e) => setPhone(e.target.value)} inputMode="tel" autoComplete="tel" placeholder="442 800 1001" />
+              </label>
+              <label>PIN de 4 dígitos
+                <input className="pin-input" value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 4))} inputMode="numeric" autoComplete="one-time-code" placeholder="••••" maxLength={4} />
+              </label>
+              {error ? <p className="error">{error}</p> : null}
+              <button className="btn block" disabled={busy}>{busy ? 'Entrando…' : 'Entrar'}</button>
+              <button type="button" className="btn ghost block" onClick={() => { setMode('register'); setError(''); }}>Quiero registrarme</button>
+            </form>
+          ) : (
+            <form className="stack" onSubmit={submitRegister}>
+              <p className="muted">Nombre, teléfono, PIN, CLABE e INE. El operador te verifica después.</p>
+              <label>Nombre<input value={register.name} onChange={(e) => setRegister({ ...register, name: e.target.value })} /></label>
+              <label>Teléfono<input value={register.phone} onChange={(e) => setRegister({ ...register, phone: e.target.value })} inputMode="tel" /></label>
+              <label>PIN de 4 dígitos
+                <input className="pin-input" value={register.pin} onChange={(e) => setRegister({ ...register, pin: e.target.value.replace(/\D/g, '').slice(0, 4) })} inputMode="numeric" maxLength={4} />
+              </label>
+              <label>CLABE de 18 dígitos<input value={register.clabe} onChange={(e) => setRegister({ ...register, clabe: e.target.value })} inputMode="numeric" /></label>
+              <label>Zona<input value={register.zone} onChange={(e) => setRegister({ ...register, zone: e.target.value })} /></label>
+              <label>Presentación<textarea value={register.bio} onChange={(e) => setRegister({ ...register, bio: e.target.value })} /></label>
+              <label className="btn ghost block file-pick">Foto de perfil<input type="file" accept="image/*" onChange={(e) => setRegister({ ...register, photo: e.target.files?.[0] || null })} /></label>
+              <label className="btn ghost block file-pick">Foto de INE<input type="file" accept="image/*" onChange={(e) => setRegister({ ...register, ine: e.target.files?.[0] || null })} /></label>
+              {error ? <p className="error">{error}</p> : null}
+              <button className="btn block" disabled={busy}>{busy ? 'Enviando…' : 'Crear mi perfil'}</button>
+              <button type="button" className="btn ghost block" onClick={() => { setMode('login'); setError(''); }}>Ya tengo PIN</button>
+            </form>
+          )}
+        </section>
+      </main>
+    );
+  }
+
+  if (!plumber) return <main className="page"><LoadingState label="Cargando perfil…" /></main>;
 
   return (
     <main className="page">
@@ -82,11 +225,7 @@ export default function Plomero({ boot, plumberId, setPlumberId }) {
             <p className="eyebrow">App del plomero</p>
             <h1 className="display">En ruta</h1>
           </div>
-          <select value={plumberId} onChange={(e) => setPlumberId(e.target.value)} aria-label="Elegir plomero de prueba">
-            {boot.plumbers.map((item) => (
-              <option key={item.id} value={item.id}>{item.name} · {item.zone}</option>
-            ))}
-          </select>
+          <button className="btn ghost" onClick={logout}>Salir</button>
         </div>
         <div className="plumber-card">
           <img src={plumber.photo_url} alt={plumber.name} />
@@ -124,6 +263,7 @@ export default function Plomero({ boot, plumberId, setPlumberId }) {
         <button className={tab === 'wallet' ? 'active' : ''} onClick={() => setTab('wallet')}>Billetera</button>
         <button className={tab === 'perfil' ? 'active' : ''} onClick={() => setTab('perfil')}>Perfil</button>
       </div>
+      {busy ? <LoadingState label="Actualizando…" /> : null}
       {error ? <p className="error">{error}</p> : null}
 
       {plumber.verification !== 'verified' && (
@@ -265,7 +405,9 @@ export default function Plomero({ boot, plumberId, setPlumberId }) {
         <section className="card stack">
           <h2>Perfil y cobro</h2>
           <label>Nombre<input value={profile.name} onChange={(e) => setProfile({ ...profile, name: e.target.value })} /></label>
+          <label>Teléfono<input value={profile.phone} onChange={(e) => setProfile({ ...profile, phone: e.target.value })} inputMode="tel" /></label>
           <label>CLABE de 18 dígitos<input value={profile.clabe} onChange={(e) => setProfile({ ...profile, clabe: e.target.value })} inputMode="numeric" /></label>
+          <label>Nuevo PIN de 4 dígitos<input className="pin-input" value={profile.pin} onChange={(e) => setProfile({ ...profile, pin: e.target.value.replace(/\D/g, '').slice(0, 4) })} inputMode="numeric" maxLength={4} placeholder="Opcional" /></label>
           <label>Radio de servicio (km)<input type="number" value={profile.radius_km} onChange={(e) => setProfile({ ...profile, radius_km: e.target.value })} /></label>
           <label>Zona<input value={profile.zone} onChange={(e) => setProfile({ ...profile, zone: e.target.value })} /></label>
           <label>Presentación<textarea value={profile.bio} onChange={(e) => setProfile({ ...profile, bio: e.target.value })} /></label>
@@ -275,10 +417,11 @@ export default function Plomero({ boot, plumberId, setPlumberId }) {
           <button className="btn block" disabled={busy} onClick={() => run(async () => {
             const form = new FormData();
             Object.entries(profile).forEach(([key, value]) => {
+              if (key === 'pin' && !value) return;
               if (value) form.append(key, value);
             });
             await api(`/api/plumber/${plumberId}`, { method: 'PATCH', body: form });
-          })}>Guardar perfil</button>
+          })}>{busy ? 'Guardando…' : 'Guardar perfil'}</button>
         </section>
       )}
     </main>

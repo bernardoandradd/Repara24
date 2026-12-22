@@ -64,6 +64,7 @@ db.exec(`
     jobs_completed INTEGER NOT NULL DEFAULT 0,
     priority_score REAL NOT NULL DEFAULT 80,
     bio TEXT,
+    pin_hash TEXT,
     created_at TEXT NOT NULL
   );
 
@@ -171,7 +172,54 @@ db.exec(`
     payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    role TEXT NOT NULL,
+    plumber_id TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
 `);
+
+migrate();
+
+function columnNames(table) {
+  return db.prepare(`PRAGMA table_info(${table})`).all().map((col) => col.name);
+}
+
+function migrate() {
+  const plumberCols = columnNames('plumbers');
+  if (!plumberCols.includes('pin_hash')) {
+    db.exec('ALTER TABLE plumbers ADD COLUMN pin_hash TEXT');
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS sessions (
+      id TEXT PRIMARY KEY,
+      token_hash TEXT NOT NULL UNIQUE,
+      role TEXT NOT NULL,
+      plumber_id TEXT,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
+    CREATE INDEX IF NOT EXISTS idx_sessions_plumber ON sessions(plumber_id);
+  `);
+}
+
+export function closeDb() {
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  } catch {
+    // The process is shutting down; still try to close the handle.
+  }
+  db.close();
+}
+
+export function pingDb() {
+  return db.prepare('SELECT 1 AS ok').get();
+}
 
 export function nowIso() {
   return new Date().toISOString();
@@ -229,8 +277,13 @@ export function scrubContact(text) {
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[correo oculto]');
 }
 
+const PRIVATE_PLUMBER_KEYS = ['phone', 'clabe', 'ine_url', 'ine', 'pin_hash', 'pin', 'wallet', 'held_mxn', 'ready_mxn', 'paid_mxn'];
+
 export function publicPlumber(row, { includePrivate = false } = {}) {
   if (!row) return null;
+  const verified = row.verification === 'verified';
+  const active = Boolean(row.online);
+  const rating = Number(row.rating_avg || 0);
   const base = {
     id: row.id,
     name: row.name,
@@ -240,20 +293,33 @@ export function publicPlumber(row, { includePrivate = false } = {}) {
     lng: row.lng,
     radius_km: row.radius_km,
     verification: row.verification,
-    online: Boolean(row.online),
-    rating_avg: Number(row.rating_avg || 0),
+    verified,
+    online: active,
+    active,
+    rating,
+    rating_avg: rating,
     rating_count: row.rating_count,
     jobs_completed: row.jobs_completed,
     priority_score: Number(row.priority_score || 0),
     bio: row.bio,
   };
-  if (includePrivate) {
-    return {
-      ...base,
-      phone: row.phone,
-      ine_url: row.ine_url,
-      clabe: row.clabe,
-    };
+  if (!includePrivate) return base;
+  return {
+    ...base,
+    phone: row.phone,
+    ine_url: row.ine_url,
+    clabe: row.clabe,
+    has_pin: Boolean(row.pin_hash),
+  };
+}
+
+export function scrubPublicPayload(value) {
+  if (Array.isArray(value)) return value.map(scrubPublicPayload);
+  if (!value || typeof value !== 'object') return value;
+  const next = {};
+  for (const [key, nested] of Object.entries(value)) {
+    if (PRIVATE_PLUMBER_KEYS.includes(key)) continue;
+    next[key] = scrubPublicPayload(nested);
   }
-  return base;
+  return next;
 }

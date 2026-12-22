@@ -1,21 +1,133 @@
 const base = process.env.BASE_URL || 'http://127.0.0.1:3000';
+const adminPassword = process.env.ADMIN_PASSWORD || (process.env.NODE_ENV === 'production' ? '' : 'repara24-dev');
+
+const cookies = { admin: '', plumber: '' };
+
+function cookieHeader() {
+  return [
+    cookies.admin ? `repara24_admin=${cookies.admin}` : '',
+    cookies.plumber ? `repara24_plumber=${cookies.plumber}` : '',
+  ].filter(Boolean).join('; ');
+}
+
+function captureCookies(response) {
+  const raw = typeof response.headers.getSetCookie === 'function'
+    ? response.headers.getSetCookie()
+    : [response.headers.get('set-cookie')].filter(Boolean);
+  for (const entry of raw) {
+    const [pair] = String(entry).split(';');
+    const index = pair.indexOf('=');
+    if (index === -1) continue;
+    const key = pair.slice(0, index).trim();
+    const value = decodeURIComponent(pair.slice(index + 1).trim());
+    if (key === 'repara24_admin') cookies.admin = value;
+    if (key === 'repara24_plumber') cookies.plumber = value;
+  }
+}
 
 async function req(path, options = {}) {
-  const response = await fetch(`${base}${path}`, options);
+  const headers = { ...(options.headers || {}) };
+  const cookie = cookieHeader();
+  if (cookie) headers.Cookie = cookie;
+  const response = await fetch(`${base}${path}`, { ...options, headers });
+  captureCookies(response);
   const text = await response.text();
   let data;
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-  if (!response.ok) throw new Error(`${options.method || 'GET'} ${path} -> ${response.status} ${data?.error || text}`);
+  if (!response.ok) {
+    const error = new Error(`${options.method || 'GET'} ${path} -> ${response.status} ${data?.error || text}`);
+    error.status = response.status;
+    error.data = data;
+    throw error;
+  }
   return data;
+}
+
+async function reqRaw(path, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  const cookie = cookieHeader();
+  if (cookie) headers.Cookie = cookie;
+  const response = await fetch(`${base}${path}`, { ...options, headers });
+  captureCookies(response);
+  return response;
 }
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
 }
 
+function collectKeys(value, keys = new Set()) {
+  if (Array.isArray(value)) {
+    value.forEach((item) => collectKeys(item, keys));
+    return keys;
+  }
+  if (value && typeof value === 'object') {
+    for (const [key, nested] of Object.entries(value)) {
+      keys.add(key);
+      collectKeys(nested, keys);
+    }
+  }
+  return keys;
+}
+
+const health = await req('/api/health');
+assert(health.ok === true, 'El healthcheck debe responder ok');
+assert(health.brand === 'Repara24', 'El healthcheck debe incluir la marca');
+assert(health.db === 'ok', 'El healthcheck debe confirmar SQLite');
+assert(health.timestamp, 'El healthcheck debe incluir timestamp');
+
 const boot = await req('/api/bootstrap');
 assert(boot.brand === 'Repara24', 'La marca debe ser Repara24');
 assert(boot.services.length >= 12, 'Deben existir 12 servicios');
+const bootKeys = collectKeys(boot);
+assert(!bootKeys.has('clabe'), 'GET /api/bootstrap no debe filtrar clabe');
+assert(!bootKeys.has('phone'), 'GET /api/bootstrap no debe filtrar phone');
+assert(!bootKeys.has('ine_url'), 'GET /api/bootstrap no debe filtrar INE');
+assert(!bootKeys.has('pin_hash'), 'GET /api/bootstrap no debe filtrar pin_hash');
+const bootText = JSON.stringify(boot);
+assert(!bootText.includes('012180001234567890'), 'GET /api/bootstrap no debe incluir CLABE de plomeros');
+assert(!bootText.includes('4428001001'), 'GET /api/bootstrap no debe incluir teléfonos de plomeros');
+assert(boot.plumbers.every((plumber) => plumber.id && plumber.name && plumber.zone && plumber.rating != null), 'El bootstrap público solo debe traer datos de vitrina');
+
+const adminDenied = await reqRaw('/api/admin/overview');
+assert(adminDenied.status === 401, 'El panel admin debe exigir sesión');
+const backupDenied = await reqRaw('/api/admin/backup');
+assert(backupDenied.status === 401, 'El respaldo debe exigir sesión de operador');
+
+if (!adminPassword) throw new Error('Define ADMIN_PASSWORD para correr las pruebas en producción.');
+const adminLogin = await req('/api/admin/login', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ password: adminPassword }),
+});
+assert(adminLogin.ok, 'El login de operador debe funcionar');
+assert(cookies.admin, 'El login de operador debe dejar cookie HttpOnly');
+const adminSession = await req('/api/admin/session');
+assert(adminSession.authenticated, 'La sesión de operador debe quedar activa');
+const overview = await req('/api/admin/overview');
+assert(overview.plumbers.some((plumber) => plumber.clabe), 'El admin autenticado sí puede ver CLABE');
+
+const backupResponse = await reqRaw('/api/admin/backup');
+assert(backupResponse.ok, 'El respaldo admin debe descargarse');
+const backupBuf = Buffer.from(await backupResponse.arrayBuffer());
+assert(backupBuf.subarray(0, 15).toString() === 'SQLite format 3', 'El respaldo debe ser un archivo SQLite');
+const disposition = backupResponse.headers.get('content-disposition') || '';
+assert(/repara24-backup-\d{8}\.sqlite/.test(disposition), 'El respaldo debe llamarse repara24-backup-YYYYMMDD.sqlite');
+
+const plumberDenied = await reqRaw('/api/plumber/radar');
+assert(plumberDenied.status === 401, 'El radar del plomero debe exigir PIN');
+const meDenied = await reqRaw('/api/plumbers/me');
+assert(meDenied.status === 401, '/api/plumbers/me debe exigir sesión');
+
+const plumberLogin = await req('/api/plumbers/login', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ phone: '4428001001', pin: '1234' }),
+});
+assert(plumberLogin.ok, 'El login de plomero con teléfono y PIN debe funcionar');
+assert(plumberLogin.plumber.phone, 'El plomero autenticado sí ve su teléfono');
+const me = await req('/api/plumbers/me');
+assert(me.clabe && me.phone && me.ine_url, ' /api/plumbers/me debe devolver el perfil privado propio');
 
 const created = await req('/api/jobs', {
   method: 'POST',
@@ -71,7 +183,7 @@ await req('/api/plumber/pl_carlos/online', {
   body: JSON.stringify({ online: true }),
 });
 
-const radar = await req('/api/plumber/radar?plumber_id=pl_carlos');
+const radar = await req('/api/plumber/radar');
 assert(radar.open_jobs.some((job) => job.id === created.id), 'El servicio pagado debe aparecer en el radar');
 assert(!radar.open_jobs.find((job) => job.id === created.id).address, 'La dirección exacta no debe verse antes de aceptar');
 
@@ -129,6 +241,19 @@ assert(warranty.tied_to_in_app_payment, 'La garantía debe estar ligada al pago 
 
 const wallet = await req('/api/plumber/pl_carlos/wallet');
 assert(wallet.ready_mxn > 0, 'Debe haber saldo listo para SPEI');
+
+await req('/api/plumbers/logout', { method: 'POST' });
+cookies.plumber = '';
+const luisLogin = await req('/api/plumbers/login', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ phone: '4428001002', pin: '1234' }),
+});
+assert(luisLogin.plumber.id === 'pl_luis', 'Luis debe poder entrar con su teléfono y PIN');
+const foreignWallet = await reqRaw('/api/plumber/pl_carlos/wallet');
+assert(foreignWallet.status === 403, 'Un plomero no debe ver la billetera de otro');
+const foreignJob = await reqRaw('/api/jobs/job_curso?role=plumber');
+assert(foreignJob.status === 403, 'Un plomero no debe ver trabajos asignados a otro');
 
 const lead = await req('/api/webhooks/whatsapp', {
   method: 'POST',

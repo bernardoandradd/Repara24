@@ -1,4 +1,5 @@
 import { db, nowIso } from './db.js';
+import { hashPin } from './auth.js';
 
 const SERVICES = [
   ['svc_diagnostico', 'Visita de diagnóstico', 'Revisión en sitio cuando el problema no se puede cotizar a distancia. Los $350 se abonan si apruebas la reparación.', 350, 'diagnostico,visita,no se,no sé,revision,revisión', 1],
@@ -48,6 +49,7 @@ function wipe() {
     DELETE FROM payouts;
     DELETE FROM omnichannel_leads;
     DELETE FROM jobs;
+    DELETE FROM sessions;
     DELETE FROM plumbers;
     DELETE FROM customers;
     DELETE FROM services;
@@ -77,31 +79,32 @@ function seed() {
   insertCustomer.run('cust_hector', 'Héctor Ramírez', '4425550144', 4.7, 3, created);
   insertCustomer.run('cust_sofia', 'Sofía Navarro', '4425550177', 4.8, 4, created);
 
+  const demoPin = hashPin('1234');
   const insertPlumber = db.prepare(
     `INSERT INTO plumbers (
       id, name, phone, photo_url, ine_url, clabe, lat, lng, zone, radius_km,
-      verification, online, rating_avg, rating_count, jobs_completed, priority_score, bio, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      verification, online, rating_avg, rating_count, jobs_completed, priority_score, bio, pin_hash, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
   insertPlumber.run(
     'pl_carlos', 'Carlos Méndez', '4428001001', '/uploads/plumber-carlos.svg', '/uploads/seed-ine.svg',
     '012180001234567890', 20.6712, -100.3384, 'Zibatá', 12, 'verified', 1, 4.9, 38, 126, 96,
-    'Plomero en Zibatá. Fugas, WC y boiler. Llega con refacciones de uso diario.', created
+    'Plomero en Zibatá. Fugas, WC y boiler. Llega con refacciones de uso diario.', demoPin, created
   );
   insertPlumber.run(
     'pl_luis', 'Luis Hernández', '4428001002', '/uploads/plumber-luis.svg', '/uploads/seed-ine.svg',
     '012180001234567891', 20.6548, -100.3612, 'El Refugio', 10, 'verified', 1, 4.8, 29, 94, 92,
-    'Atiende El Refugio y zonas cercanas. Especialista en destapes y bombas.', created
+    'Atiende El Refugio y zonas cercanas. Especialista en destapes y bombas.', demoPin, created
   );
   insertPlumber.run(
     'pl_miguel', 'Miguel Ángel Soto', '4428001003', '/uploads/plumber-miguel.svg', '/uploads/seed-ine.svg',
     '012180001234567892', 20.7015, -100.4468, 'Juriquilla', 11, 'verified', 0, 4.7, 21, 71, 88,
-    'Juriquilla y Jurica. Instalaciones y tinacos.', created
+    'Juriquilla y Jurica. Instalaciones y tinacos.', demoPin, created
   );
   insertPlumber.run(
     'pl_roberto', 'Roberto Vargas', '4428001004', '/uploads/plumber-roberto.svg', '/uploads/seed-ine.svg',
     '012180001234567893', 20.6862, -100.3275, 'Zakia', 9, 'pending', 0, 5, 0, 0, 70,
-    'Recién registrado en Zakia. Pendiente de verificar INE y CLABE.', created
+    'Recién registrado en Zakia. Pendiente de verificar INE y CLABE.', demoPin, created
   );
 
   const insertJob = db.prepare(
