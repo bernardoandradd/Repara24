@@ -286,3 +286,58 @@ pre.copy {
 .promise p { color: #f4efe6; }
 .file-pick { position: relative; overflow: hidden; display: grid; place-items: center; }
 .file-pick input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+
+.boot-hero { min-height: 100vh; border-radius: 0; }
+.boot-hero .loading-state { color: white; padding-bottom: 28px; }
+.login-card { max-width: 460px; margin: 8px auto 0; }
+.pin-input { letter-spacing: 0.4em; text-align: center; font-size: 24px; font-weight: 800; }
+.loading-state {
+  display: flex; align-items: center; gap: 10px;
+  color: var(--navy); font-weight: 750; margin: 8px 0 12px;
+}
+.spinner {
+  width: 18px; height: 18px; border-radius: 50%;
+  border: 3px solid #eadfce; border-top-color: var(--pink);
+  animation: spin 0.7s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.toast-stack {
+  position: fixed; left: 12px; right: 12px; top: calc(10px + env(safe-area-inset-top));
+  z-index: 80; display: grid; gap: 8px; pointer-events: none;
+}
+.toast {
+  pointer-events: auto;
+  background: var(--navy); color: white; border-radius: 16px;
+  padding: 12px 14px; box-shadow: var(--shadow);
+  border-left: 4px solid var(--pink); font-weight: 750;
+}
+.toast.error { background: #9f1239; border-left-color: #fecdd3; }
+.toast.ok { background: #0f6b4c; border-left-color: #bbf7d0; }
+
+.whatsapp-share { margin-top: 12px; text-decoration: none; display: grid; place-items: center; }
+.warranty .btn { color: white; }
+
+@media (max-width: 430px) {
+  .page { padding: 12px; }
+  .display { font-size: 28px; }
+  .brand-logo { height: 44px; }
+  .hero { border-radius: 22px; }
+  .hero-copy { padding: 4px 14px 16px; }
+  .hero h1 { font-size: 30px; }
+  .card { padding: 14px; border-radius: 18px; }
+  .price { font-size: 30px; }
+  .role-switch button, .bottom-nav button { padding: 10px 4px; font-size: 13px; }
+  .tabs { overflow-x: auto; flex-wrap: nowrap; padding-bottom: 4px; }
+  .spread { flex-wrap: wrap; }
+  input, textarea, select, .btn { min-height: 46px; }
+  .stamp { padding: 12px; }
+  .stamp strong { font-size: 13px; }
+  pre.copy { font-size: 11px; }
+}
+
+@media (max-width: 375px) {
+  .page { padding: 10px; }
+  .display { font-size: 26px; }
+  .pilot-chip { display: none; }
+}

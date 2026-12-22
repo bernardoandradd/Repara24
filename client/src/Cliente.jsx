@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { api, mxn, nextDays, STATUS_LABEL, WINDOWS } from './api.js';
+import { api, mxn, nextDays, STATUS_LABEL, WINDOWS, whatsappShareUrl } from './api.js';
 import MapView from './MapView.jsx';
+import { LoadingState, useToast } from './Toast.jsx';
 
 const STEPS = ['Ubicación', 'Problema', 'Diagnóstico', 'Foto', 'Horario', 'Pago'];
 
 export default function Cliente({ boot }) {
+  const toast = useToast();
   const [params, setParams] = useSearchParams();
   const [jobs, setJobs] = useState([]);
+  const [jobsLoading, setJobsLoading] = useState(true);
   const [job, setJob] = useState(null);
   const [wizard, setWizard] = useState(false);
   const [step, setStep] = useState(0);
@@ -32,6 +35,7 @@ export default function Cliente({ boot }) {
   async function loadJobs() {
     const list = await api(`/api/jobs?role=customer&customer_id=${boot.demo_customer_id}`);
     setJobs(list);
+    setJobsLoading(false);
   }
 
   async function refreshJob(id) {
@@ -86,12 +90,19 @@ export default function Cliente({ boot }) {
   }
 
   useEffect(() => {
-    loadJobs().catch((err) => setError(err.message));
+    loadJobs().catch((err) => {
+      setError(err.message);
+      toast.error(err.message);
+      setJobsLoading(false);
+    });
   }, []);
 
   useEffect(() => {
     const id = params.get('job');
-    if (id) openJob(id).catch((err) => setError(err.message));
+    if (id) openJob(id).catch((err) => {
+      setError(err.message);
+      toast.error(err.message);
+    });
   }, [params]);
 
   useEffect(() => {
@@ -109,6 +120,7 @@ export default function Cliente({ boot }) {
       await action();
     } catch (err) {
       setError(err.message);
+      toast.error(err.message);
     } finally {
       setBusy(false);
     }
@@ -194,6 +206,7 @@ export default function Cliente({ boot }) {
     const paid = await api(`/api/jobs/${job.id}/pay-demo`, { method: 'POST' });
     setJob(paid);
     setWizard(false);
+    toast.success(`Pago retenido. Folio ${paid.warranty_folio}.`);
     await loadJobs();
   }
 
@@ -204,6 +217,7 @@ export default function Cliente({ boot }) {
       <main className="page">
         <div className="steps">{STEPS.map((label, index) => <span key={label} className={index <= step ? 'on' : ''} />)}</div>
         <p className="small muted">Paso {step + 1} de {STEPS.length}: {STEPS[step]}</p>
+        {busy ? <LoadingState label="Guardando tu solicitud…" /> : null}
         {error ? <p className="error">{error}</p> : null}
 
         {step === 0 && (
@@ -213,7 +227,7 @@ export default function Cliente({ boot }) {
             <MapView marker={[lat, lng]} onPick={(nextLat, nextLng) => { setLat(nextLat); setLng(nextLng); }} />
             <label>Calle y número<input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="Ej. Circuito Universidades 120" /></label>
             <label>Referencias<input value={refs} onChange={(e) => setRefs(e.target.value)} placeholder="Portón, torre, color de casa" /></label>
-            <button className="btn block" disabled={busy} onClick={() => run(saveLocation)}>Continuar</button>
+            <button className="btn block" disabled={busy} onClick={() => run(saveLocation)}>{busy ? 'Guardando…' : 'Continuar'}</button>
           </section>
         )}
 
@@ -221,7 +235,7 @@ export default function Cliente({ boot }) {
           <section className="card stack">
             <h2>¿Qué pasó?</h2>
             <textarea value={problem} onChange={(e) => setProblem(e.target.value)} placeholder="Ej. El WC no baja y el agua ya se está saliendo." />
-            <button className="btn block" disabled={busy} onClick={() => run(saveProblem)}>Pedir diagnóstico</button>
+            <button className="btn block" disabled={busy} onClick={() => run(saveProblem)}>{busy ? 'Diagnosticando…' : 'Pedir diagnóstico'}</button>
           </section>
         )}
 
@@ -286,8 +300,9 @@ export default function Cliente({ boot }) {
               const paid = await api(`/api/jobs/${job.id}/pay-demo`, { method: 'POST' });
               setJob(paid);
               setWizard(false);
+              toast.success(`Pago retenido. Folio ${paid.warranty_folio}.`);
               await loadJobs();
-            })}>Pagar ahora (Modo Piloto / Demo)</button>
+            })}>{busy ? 'Procesando pago…' : 'Pagar ahora (Modo Piloto / Demo)'}</button>
           </section>
         )}
 
@@ -300,6 +315,7 @@ export default function Cliente({ boot }) {
     return (
       <main className="page">
         <button className="btn ghost" onClick={() => { setJob(null); setParams({}); loadJobs(); }}>Volver</button>
+        {busy ? <LoadingState label="Actualizando tu servicio…" /> : null}
         {error ? <p className="error">{error}</p> : null}
         <JobDetail
           job={job}
@@ -373,6 +389,7 @@ export default function Cliente({ boot }) {
       <section className="card" style={{ marginTop: 12 }}>
         <h2>Mis servicios</h2>
         <p className="small muted">Estás como Cliente, sin registro. Cambia a Plomero o Admin para seguir el mismo servicio de punta a punta.</p>
+        {jobsLoading ? <LoadingState label="Cargando tus servicios…" /> : null}
         <div className="stack">
           {jobs.map((item) => (
             <button key={item.id} className="choice" onClick={() => openJob(item.id)}>
@@ -418,6 +435,14 @@ function JobDetail({ job, messages, chatText, setChatText, stars, setStars, comm
           <div className="folio">{job.warranty_folio}</div>
           <p>PLOMERÍA DE CONFIANZA</p>
           <p className="small">{job.warranty_until ? `Vigente hasta ${new Date(job.warranty_until).toLocaleDateString('es-MX')}` : 'Se activa al confirmar el trabajo y cubre 30 días.'}</p>
+          <a
+            className="btn block whatsapp-share"
+            href={whatsappShareUrl(`Repara24 · Folio ${job.warranty_folio}\n${job.service_name || 'Servicio de plomería'} en ${job.zone || 'Querétaro'}\nGuarda este folio para tu garantía de 30 días.`)}
+            target="_blank"
+            rel="noreferrer"
+          >
+            Compartir folio por WhatsApp
+          </a>
         </section>
       )}
 

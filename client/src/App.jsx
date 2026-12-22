@@ -4,15 +4,16 @@ import { api } from './api.js';
 import Cliente from './Cliente.jsx';
 import Plomero from './Plomero.jsx';
 import Admin from './Admin.jsx';
+import { LoadingState, ToastProvider, useToast } from './Toast.jsx';
 
 const ROLE_PATH = { cliente: '/cliente', plomero: '/plomero', admin: '/admin' };
 
-export default function App() {
+function AppShell() {
   const navigate = useNavigate();
   const location = useLocation();
+  const toast = useToast();
   const [boot, setBoot] = useState(null);
   const [error, setError] = useState('');
-  const [plumberId, setPlumberId] = useState(() => localStorage.getItem('repara24_plumber') || 'pl_carlos');
 
   const role = useMemo(() => {
     if (location.pathname.startsWith('/plomero')) return 'plomero';
@@ -23,17 +24,16 @@ export default function App() {
   useEffect(() => {
     api('/api/bootstrap')
       .then(setBoot)
-      .catch((err) => setError(err.message));
+      .catch((err) => {
+        setError(err.message);
+        toast.error(err.message);
+      });
   }, []);
 
   useEffect(() => {
     localStorage.setItem('repara24_role', role);
     window.scrollTo(0, 0);
   }, [role]);
-
-  useEffect(() => {
-    localStorage.setItem('repara24_plumber', plumberId);
-  }, [plumberId]);
 
   function go(nextRole) {
     navigate(ROLE_PATH[nextRole]);
@@ -44,8 +44,9 @@ export default function App() {
   }
   if (!boot) {
     return (
-      <div className="hero" style={{ minHeight: '100vh', borderRadius: 0 }}>
+      <div className="hero boot-hero">
         <img src="/logo-repara24.jpg" alt="Repara24, plomería de confianza" />
+        <LoadingState label="Cargando Repara24…" />
       </div>
     );
   }
@@ -67,7 +68,7 @@ export default function App() {
       <Routes>
         <Route path="/" element={<Navigate to="/cliente" replace />} />
         <Route path="/cliente" element={<Cliente boot={boot} />} />
-        <Route path="/plomero" element={<Plomero boot={boot} plumberId={plumberId} setPlumberId={setPlumberId} />} />
+        <Route path="/plomero" element={<Plomero boot={boot} />} />
         <Route path="/admin" element={<Admin boot={boot} onReset={() => api('/api/bootstrap').then(setBoot)} />} />
       </Routes>
 
@@ -77,5 +78,13 @@ export default function App() {
         <button className={role === 'admin' ? 'active' : ''} onClick={() => go('admin')}>Admin</button>
       </nav>
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ToastProvider>
+      <AppShell />
+    </ToastProvider>
   );
 }

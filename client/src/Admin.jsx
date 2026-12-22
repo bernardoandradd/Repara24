@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, mxn, STATUS_LABEL } from './api.js';
 import MapView from './MapView.jsx';
+import { LoadingState, useToast } from './Toast.jsx';
 
 const TABS = [
   ['ops', 'Operación'],
@@ -12,13 +13,23 @@ const TABS = [
 ];
 
 export default function Admin({ boot, onReset }) {
+  const toast = useToast();
+  const [session, setSession] = useState(null);
+  const [password, setPassword] = useState('');
   const [tab, setTab] = useState('ops');
   const [data, setData] = useState(null);
   const [omni, setOmni] = useState(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
   const [fees, setFees] = useState(boot.settings);
   const [speiRef, setSpeiRef] = useState({});
+
+  async function loadSession() {
+    const next = await api('/api/admin/session');
+    setSession(next);
+    return next;
+  }
 
   async function load() {
     const overview = await api('/api/admin/overview');
@@ -28,24 +39,119 @@ export default function Admin({ boot, onReset }) {
   }
 
   useEffect(() => {
-    load().catch((err) => setError(err.message));
+    loadSession().catch((err) => {
+      setError(err.message);
+      toast.error(err.message);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!session?.authenticated) return undefined;
+    load().catch((err) => {
+      setError(err.message);
+      toast.error(err.message);
+    });
     const timer = setInterval(() => load().catch(() => {}), 4000);
     return () => clearInterval(timer);
-  }, []);
+  }, [session?.authenticated]);
+
+  async function login(event) {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await api('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+      setPassword('');
+      await loadSession();
+      toast.success('Sesión de operador iniciada.');
+    } catch (err) {
+      setError(err.message);
+      toast.error(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function logout() {
+    await api('/api/admin/logout', { method: 'POST' });
+    setData(null);
+    setOmni(null);
+    await loadSession();
+    toast.success('Sesión cerrada.');
+  }
+
+  async function downloadBackup() {
+    setBusy(true);
+    try {
+      const response = await fetch('/api/admin/backup', { credentials: 'include' });
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        throw new Error(payload.error || 'No se pudo descargar el respaldo.');
+      }
+      const blob = await response.blob();
+      const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `repara24-backup-${stamp}.sqlite`;
+      link.click();
+      URL.revokeObjectURL(url);
+      toast.success('Respaldo descargado.');
+    } catch (err) {
+      setError(err.message);
+      toast.error(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function run(action, ok = 'Listo.') {
     setError('');
     setNotice('');
+    setBusy(true);
     try {
       await action();
       await load();
       setNotice(ok);
+      toast.success(ok);
     } catch (err) {
       setError(err.message);
+      toast.error(err.message);
+    } finally {
+      setBusy(false);
     }
   }
 
-  if (!data) return <main className="page"><p>Cargando panel…</p></main>;
+  if (!session) {
+    return <main className="page"><LoadingState label="Revisando sesión de operador…" /></main>;
+  }
+
+  if (!session.authenticated) {
+    return (
+      <main className="page">
+        <section className="login-card card stack">
+          <p className="eyebrow">Operador del piloto</p>
+          <h1 className="display">Panel Repara24</h1>
+          <p className="muted">Entra con la contraseña de operador para ver comisiones, verificación, SPEI y respaldos.</p>
+          {session.login_error ? <p className="error">{session.login_error}</p> : null}
+          {session.using_dev_default ? <p className="small muted">En desarrollo puedes usar la contraseña local del README.</p> : null}
+          <form className="stack" onSubmit={login}>
+            <label>Contraseña
+              <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" placeholder="Contraseña de operador" />
+            </label>
+            {error ? <p className="error">{error}</p> : null}
+            <button className="btn block" disabled={busy || !session.login_available}>{busy ? 'Entrando…' : 'Entrar al panel'}</button>
+          </form>
+        </section>
+      </main>
+    );
+  }
+
+  if (!data) return <main className="page"><LoadingState label="Cargando panel…" /></main>;
 
   const origin = window.location.origin;
   const curlOmni = `curl -X POST ${origin}/api/intake/omnichannel \\\n  -H "Content-Type: application/json" \\\n  -d '{"channel":"whatsapp","name":"Laura Méndez","phone":"4425550101","message":"Se tapó el lavabo en Zibatá"}'`;
@@ -53,13 +159,22 @@ export default function Admin({ boot, onReset }) {
 
   return (
     <main className="page">
-      <p className="eyebrow">Operador del piloto</p>
-      <h1 className="display">Panel Repara24</h1>
+      <div className="spread">
+        <div>
+          <p className="eyebrow">Operador del piloto</p>
+          <h1 className="display">Panel Repara24</h1>
+        </div>
+        <button className="btn ghost" onClick={logout}>Salir</button>
+      </div>
+      <div className="row" style={{ marginTop: 12 }}>
+        <button className="btn secondary" disabled={busy} onClick={downloadBackup}>Descargar respaldo</button>
+      </div>
       <div className="tabs">
         {TABS.map(([id, label]) => (
           <button key={id} className={tab === id ? 'active' : ''} onClick={() => setTab(id)}>{label}</button>
         ))}
       </div>
+      {busy ? <LoadingState label="Actualizando panel…" /> : null}
       {error ? <p className="error">{error}</p> : null}
       {notice ? <p className="ok">{notice}</p> : null}
 
