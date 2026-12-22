@@ -1,0 +1,12 @@
+node_modules/
+client/dist/
+data/*.sqlite
+data/*.sqlite-*
+client/dist/
+uploads/*
+!uploads/.gitkeep
+!uploads/seed-*.svg
+!uploads/plumber-*.svg
+.env
+.DS_Store
+*.log

@@ -1,0 +1,489 @@
+import { useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { api, mxn, nextDays, STATUS_LABEL, WINDOWS } from './api.js';
+import MapView from './MapView.jsx';
+
+const STEPS = ['Ubicación', 'Problema', 'Diagnóstico', 'Foto', 'Horario', 'Pago'];
+
+export default function Cliente({ boot }) {
+  const [params, setParams] = useSearchParams();
+  const [jobs, setJobs] = useState([]);
+  const [job, setJob] = useState(null);
+  const [wizard, setWizard] = useState(false);
+  const [step, setStep] = useState(0);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const [lat, setLat] = useState(boot.map_center.lat);
+  const [lng, setLng] = useState(boot.map_center.lng);
+  const [address, setAddress] = useState('');
+  const [refs, setRefs] = useState('');
+  const [problem, setProblem] = useState('');
+  const [diagnostic, setDiagnostic] = useState(null);
+  const [answers, setAnswers] = useState({});
+  const [photoFile, setPhotoFile] = useState(null);
+  const [date, setDate] = useState(nextDays()[0].iso);
+  const [windowSlot, setWindowSlot] = useState(WINDOWS[0]);
+  const [messages, setMessages] = useState([]);
+  const [chatText, setChatText] = useState('');
+  const [stars, setStars] = useState(5);
+  const [comment, setComment] = useState('');
+
+  async function loadJobs() {
+    const list = await api(`/api/jobs?role=customer&customer_id=${boot.demo_customer_id}`);
+    setJobs(list);
+  }
+
+  async function refreshJob(id) {
+    const next = await api(`/api/jobs/${id}?role=customer`);
+    setJob(next);
+    if (next.chat_unlocked) setMessages(await api(`/api/jobs/${id}/messages`));
+    return next;
+  }
+
+  async function resumeDraft(next) {
+    setJob(next);
+    setWizard(true);
+    setParams({ job: next.id });
+    setAddress(next.address || '');
+    setRefs(next.address_refs || '');
+    setProblem(next.problem_text || '');
+    if (next.lat) setLat(next.lat);
+    if (next.lng) setLng(next.lng);
+    if (!next.problem_text) {
+      setStep(1);
+      return;
+    }
+    if (!next.diagnostic?.answers?.length) {
+      const result = next.diagnostic?.questions?.length
+        ? { diagnostic: next.diagnostic }
+        : await api(`/api/jobs/${next.id}/diagnose`, { method: 'POST' });
+      setDiagnostic(result.diagnostic);
+      setStep(2);
+      return;
+    }
+    setDiagnostic(next.diagnostic);
+    const hasPhoto = (next.photos || []).some((photo) => photo.kind === 'problem');
+    if (!hasPhoto) {
+      setStep(3);
+      return;
+    }
+    if (!next.schedule_date || next.status === 'draft') {
+      setStep(4);
+      return;
+    }
+    setStep(5);
+  }
+
+  async function openJob(id) {
+    const next = await refreshJob(id);
+    setParams({ job: id });
+    if (['draft', 'quoted', 'awaiting_payment'].includes(next.status) && next.payment_status === 'none') {
+      await resumeDraft(next);
+      return;
+    }
+    setWizard(false);
+  }
+
+  useEffect(() => {
+    loadJobs().catch((err) => setError(err.message));
+  }, []);
+
+  useEffect(() => {
+    const id = params.get('job');
+    if (id) openJob(id).catch((err) => setError(err.message));
+  }, [params]);
+
+  useEffect(() => {
+    if (!job?.id || wizard) return undefined;
+    const timer = setInterval(() => {
+      refreshJob(job.id).catch(() => {});
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [job?.id, wizard]);
+
+  async function run(action) {
+    setBusy(true);
+    setError('');
+    try {
+      await action();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function startWizard() {
+    setWizard(true);
+    setJob(null);
+    setStep(0);
+    setDiagnostic(null);
+    setAnswers({});
+    setPhotoFile(null);
+    setProblem('');
+    setParams({});
+  }
+
+  async function saveLocation() {
+    const created = await api('/api/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customer_id: boot.demo_customer_id,
+        customer_name: 'Bernardo',
+        lat,
+        lng,
+        address,
+        address_refs: refs,
+      }),
+    });
+    setJob(created);
+    setStep(1);
+  }
+
+  async function saveProblem() {
+    await api(`/api/jobs/${job.id}/problem`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ problem_text: problem }),
+    });
+    const result = await api(`/api/jobs/${job.id}/diagnose`, { method: 'POST' });
+    setDiagnostic(result.diagnostic);
+    setStep(2);
+  }
+
+  async function saveAnswers() {
+    const payload = diagnostic.questions.map((q) => ({ question: q.text, answer: answers[q.id] }));
+    if (payload.some((item) => !item.answer)) throw new Error('Contesta todas las preguntas.');
+    await api(`/api/jobs/${job.id}/answers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answers: payload }),
+    });
+    setStep(3);
+  }
+
+  async function savePhoto() {
+    if (!photoFile) throw new Error('La foto del problema es obligatoria.');
+    const form = new FormData();
+    form.append('photo', photoFile);
+    form.append('kind', 'problem');
+    await api(`/api/jobs/${job.id}/photos`, { method: 'POST', body: form });
+    setStep(4);
+  }
+
+  async function saveSchedule() {
+    const result = await api(`/api/jobs/${job.id}/schedule`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ schedule_date: date, schedule_window: windowSlot }),
+    });
+    setJob(result.job);
+    setStep(5);
+  }
+
+  async function pay() {
+    if (boot.stripe_enabled) {
+      const checkout = await api(`/api/jobs/${job.id}/checkout`, { method: 'POST' });
+      if (checkout.url) {
+        window.location.href = checkout.url;
+        return;
+      }
+    }
+    const paid = await api(`/api/jobs/${job.id}/pay-demo`, { method: 'POST' });
+    setJob(paid);
+    setWizard(false);
+    await loadJobs();
+  }
+
+  const days = useMemo(() => nextDays(), []);
+
+  if (wizard) {
+    return (
+      <main className="page">
+        <div className="steps">{STEPS.map((label, index) => <span key={label} className={index <= step ? 'on' : ''} />)}</div>
+        <p className="small muted">Paso {step + 1} de {STEPS.length}: {STEPS[step]}</p>
+        {error ? <p className="error">{error}</p> : null}
+
+        {step === 0 && (
+          <section className="card stack">
+            <h2>¿Dónde es el servicio?</h2>
+            <p className="muted">Toca el mapa para dejar el pin. El piloto arranca en Zibatá, Querétaro.</p>
+            <MapView marker={[lat, lng]} onPick={(nextLat, nextLng) => { setLat(nextLat); setLng(nextLng); }} />
+            <label>Calle y número<input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="Ej. Circuito Universidades 120" /></label>
+            <label>Referencias<input value={refs} onChange={(e) => setRefs(e.target.value)} placeholder="Portón, torre, color de casa" /></label>
+            <button className="btn block" disabled={busy} onClick={() => run(saveLocation)}>Continuar</button>
+          </section>
+        )}
+
+        {step === 1 && (
+          <section className="card stack">
+            <h2>¿Qué pasó?</h2>
+            <textarea value={problem} onChange={(e) => setProblem(e.target.value)} placeholder="Ej. El WC no baja y el agua ya se está saliendo." />
+            <button className="btn block" disabled={busy} onClick={() => run(saveProblem)}>Pedir diagnóstico</button>
+          </section>
+        )}
+
+        {step === 2 && diagnostic && (
+          <section className="card stack">
+            <h2>{diagnostic.category_label}</h2>
+            <p>{diagnostic.summary}</p>
+            <p className="small muted">{diagnostic.source === 'motor_local' ? 'Diagnóstico con el motor local de plomería.' : 'Diagnóstico con IA.'}</p>
+            {diagnostic.questions.map((q) => (
+              <div key={q.id} className="stack">
+                <strong>{q.text}</strong>
+                {(q.options || []).map((option) => (
+                  <button key={option} className={`choice ${answers[q.id] === option ? 'active' : ''}`} onClick={() => setAnswers((prev) => ({ ...prev, [q.id]: option }))}>{option}</button>
+                ))}
+                {!q.options ? <input value={answers[q.id] || ''} onChange={(e) => setAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))} /> : null}
+              </div>
+            ))}
+            <button className="btn block" disabled={busy} onClick={() => run(saveAnswers)}>Continuar</button>
+          </section>
+        )}
+
+        {step === 3 && (
+          <section className="card stack">
+            <h2>Foto del problema</h2>
+            <p className="muted">Necesitamos al menos una foto. El plomero la ve antes de aceptar.</p>
+            <label className="btn ghost block file-pick">
+              Tomar o elegir foto
+              <input type="file" accept="image/*" capture="environment" onChange={(e) => setPhotoFile(e.target.files?.[0] || null)} />
+            </label>
+            {photoFile ? <p className="ok">{photoFile.name}</p> : <p className="small muted">Todavía no hay foto.</p>}
+            <button className="btn block" disabled={busy} onClick={() => run(savePhoto)}>Subir foto</button>
+          </section>
+        )}
+
+        {step === 4 && (
+          <section className="card stack">
+            <h2>¿Cuándo te queda bien?</h2>
+            <div className="row">
+              {days.map((day) => (
+                <button key={day.iso} className={`choice ${date === day.iso ? 'active' : ''}`} onClick={() => setDate(day.iso)}>{day.label}</button>
+              ))}
+            </div>
+            <div className="stack">
+              {WINDOWS.map((slot) => (
+                <button key={slot} className={`choice ${windowSlot === slot ? 'active' : ''}`} onClick={() => setWindowSlot(slot)}>{slot}</button>
+              ))}
+            </div>
+            <button className="btn block" disabled={busy} onClick={() => run(saveSchedule)}>Ver cotización</button>
+          </section>
+        )}
+
+        {step === 5 && job && (
+          <section className="card stack">
+            <span className="badge">{job.pricing_tier === 'diagnostic' ? 'Nivel 2 · Diagnóstico pagado' : 'Nivel 1 · Precio fijo'}</span>
+            <h2>{job.service_name}</h2>
+            <div className="price">{mxn(job.total_mxn)}</div>
+            <p>{job.diagnostic?.quote_reason}</p>
+            {job.pricing_tier === 'diagnostic' ? <p className="muted">Si apruebas la reparación, los $350 de la visita se abonan al trabajo.</p> : null}
+            <p className="muted">El pago queda retenido en garantía. Se libera al plomero cuando confirmas que el trabajo terminó, o a las 24 horas si no hay disputa.</p>
+            {boot.stripe_enabled ? <button className="btn block" disabled={busy} onClick={() => run(pay)}>Pagar con tarjeta</button> : null}
+            <button className="btn block" disabled={busy} onClick={() => run(async () => {
+              const paid = await api(`/api/jobs/${job.id}/pay-demo`, { method: 'POST' });
+              setJob(paid);
+              setWizard(false);
+              await loadJobs();
+            })}>Pagar ahora (Modo Piloto / Demo)</button>
+          </section>
+        )}
+
+        <button className="btn ghost block" onClick={() => setWizard(false)}>Salir</button>
+      </main>
+    );
+  }
+
+  if (job) {
+    return (
+      <main className="page">
+        <button className="btn ghost" onClick={() => { setJob(null); setParams({}); loadJobs(); }}>Volver</button>
+        {error ? <p className="error">{error}</p> : null}
+        <JobDetail
+          job={job}
+          messages={messages}
+          chatText={chatText}
+          setChatText={setChatText}
+          stars={stars}
+          setStars={setStars}
+          comment={comment}
+          setComment={setComment}
+          busy={busy}
+          onSend={() => run(async () => {
+            await api(`/api/jobs/${job.id}/messages`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ role: 'customer', body: chatText }),
+            });
+            setChatText('');
+            setMessages(await api(`/api/jobs/${job.id}/messages`));
+          })}
+          onConfirm={() => run(async () => { setJob(await api(`/api/jobs/${job.id}/confirm`, { method: 'POST' })); await loadJobs(); })}
+          onDispute={(reason) => run(async () => {
+            setJob(await api(`/api/jobs/${job.id}/dispute`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ reason }),
+            }));
+          })}
+          onPayChange={(id) => run(async () => { setJob(await api(`/api/change-orders/${id}/pay-demo`, { method: 'POST' })); })}
+          onRejectChange={(id) => run(async () => { setJob(await api(`/api/change-orders/${id}/reject`, { method: 'POST' })); })}
+          onReview={() => run(async () => {
+            setJob(await api(`/api/jobs/${job.id}/reviews`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ role: 'customer', stars, comment }),
+            }));
+          })}
+        />
+      </main>
+    );
+  }
+
+  return (
+    <main className="page">
+      <section className="hero">
+        <img src="/logo-repara24.jpg" alt="Repara24, plomería de confianza" />
+        <div className="hero-copy">
+          <p className="eyebrow">Piloto en Querétaro</p>
+          <h1>Plomería de confianza, a domicilio</h1>
+          <p>Cuéntanos qué pasó, te damos precio cerrado en pesos y un plomero verificado llega con el pago protegido.</p>
+          <button className="btn" onClick={startWizard}>Pedir un plomero</button>
+        </div>
+      </section>
+      <div className="stamps">
+        <div className="stamp"><div><strong>Garantía 30 días</strong><span>Folio digital</span></div></div>
+        <div className="stamp"><div><strong>Precio cerrado</strong><span>En pesos</span></div></div>
+        <div className="stamp"><div><strong>Pago protegido</strong><span>En garantía</span></div></div>
+        <div className="stamp"><div><strong>Plomeros verificados</strong><span>En Querétaro</span></div></div>
+      </div>
+      <div className="steps-story">
+        <article className="step-card"><b>01</b><h3>Cuéntanos</h3><p>Ubicación, el problema, unas preguntas y una foto.</p></article>
+        <article className="step-card"><b>02</b><h3>Precio cerrado</h3><p>Catálogo fijo o visita de diagnóstico de $350 MXN.</p></article>
+        <article className="step-card"><b>03</b><h3>Plomero en camino</h3><p>Acepta, te escribe por el chat y el pago se libera al final.</p></article>
+      </div>
+      <section className="promise">
+        <h2>La promesa Repara24</h2>
+        <p>Llegamos con oficio, te hablamos claro y no soltamos el pago hasta que confirmes que el trabajo quedó bien.</p>
+      </section>
+      {error ? <p className="error">{error}</p> : null}
+      <button className="btn block" onClick={startWizard}>Pedir un plomero</button>
+      <section className="card" style={{ marginTop: 12 }}>
+        <h2>Mis servicios</h2>
+        <p className="small muted">Estás como Cliente, sin registro. Cambia a Plomero o Admin para seguir el mismo servicio de punta a punta.</p>
+        <div className="stack">
+          {jobs.map((item) => (
+            <button key={item.id} className="choice" onClick={() => openJob(item.id)}>
+              <div className="spread">
+                <strong>{item.service_name || item.problem_text || 'Solicitud en curso'}</strong>
+                <span className="badge navy">{STATUS_LABEL[item.status] || item.status}</span>
+              </div>
+              <div className="small muted">{item.zone} · {item.total_mxn ? mxn(item.total_mxn) : 'Sin cotizar'}</div>
+            </button>
+          ))}
+        </div>
+      </section>
+    </main>
+  );
+}
+
+function JobDetail({ job, messages, chatText, setChatText, stars, setStars, comment, setComment, busy, onSend, onConfirm, onDispute, onPayChange, onRejectChange, onReview }) {
+  const [dispute, setDispute] = useState('');
+  const customerReview = job.reviews?.find((r) => r.from_role === 'customer');
+  const pendingChange = job.change_orders?.find((order) => order.status === 'pending');
+
+  return (
+    <div className="stack" style={{ marginTop: 12 }}>
+      <section className="card">
+        <div className="spread">
+          <h2>{job.service_name || 'Tu servicio'}</h2>
+          <span className="badge">{STATUS_LABEL[job.status] || job.status}</span>
+        </div>
+        <p>{job.problem_text}</p>
+        <p className="muted">{job.address} · {job.zone}</p>
+        {job.schedule_date ? <p className="muted">{job.schedule_date} · {job.schedule_window}</p> : null}
+        {job.total_mxn ? <div className="price">{mxn(job.total_mxn)}</div> : null}
+        <p className="small">Pago: {{ none: 'Sin pago', held: 'Retenido en garantía', released: 'Liberado', refunded: 'Reembolsado' }[job.payment_status] || job.payment_status}</p>
+        <div className="photos">
+          {(job.photos || []).map((photo) => <img key={photo.id} src={photo.url} alt="Foto del servicio" />)}
+        </div>
+      </section>
+
+      {job.warranty_folio && (
+        <section className="warranty">
+          <img src="/logo-repara24.jpg" alt="Repara24" />
+          <div className="small">Garantía digital de 30 días · ligada al pago en la app</div>
+          <div className="folio">{job.warranty_folio}</div>
+          <p>PLOMERÍA DE CONFIANZA</p>
+          <p className="small">{job.warranty_until ? `Vigente hasta ${new Date(job.warranty_until).toLocaleDateString('es-MX')}` : 'Se activa al confirmar el trabajo y cubre 30 días.'}</p>
+        </section>
+      )}
+
+      {job.status === 'paid_searching' && (
+        <section className="card">
+          <h3>Buscando plomero cerca de ti</h3>
+          <p className="muted">En cuanto un plomero verificado acepte, verás su ficha y el chat.</p>
+        </section>
+      )}
+
+      {job.plumber && (
+        <section className="card plumber-card">
+          <img src={job.plumber.photo_url} alt={job.plumber.name} />
+          <div>
+            <strong>{job.plumber.name}</strong>
+            <div className="small muted">{job.plumber.rating_avg.toFixed(1)} ★ · {job.plumber.jobs_completed} trabajos · ETA {job.eta_minutes || job.plumber.eta_minutes || '—'} min</div>
+            <div className="small">{job.plumber.verification === 'verified' ? 'Plomero verificado' : job.plumber.verification}</div>
+          </div>
+        </section>
+      )}
+
+      {pendingChange && (
+        <section className="card stack">
+          <h3>Orden de adicional</h3>
+          {pendingChange.items.map((item) => <div key={item.concept} className="spread"><span>{item.concept}</span><strong>{mxn(item.amount_mxn)}</strong></div>)}
+          <div className="price">{mxn(pendingChange.total_mxn)}</div>
+          {pendingChange.photo_url ? <img src={pendingChange.photo_url} alt="Foto del adicional" /> : null}
+          <button className="btn block" disabled={busy} onClick={() => onPayChange(pendingChange.id)}>Aprobar y pagar adicional</button>
+          <button className="btn ghost block" disabled={busy} onClick={() => onRejectChange(pendingChange.id)}>Rechazar adicional</button>
+        </section>
+      )}
+
+      {job.chat_unlocked && (
+        <section className="card stack">
+          <h3>Chat protegido</h3>
+          <p className="small muted">No compartimos teléfonos. Si alguien pide un número, el mensaje se oculta.</p>
+          <div className="chat">
+            {messages.map((message) => (
+              <div key={message.id} className={`bubble ${message.sender_role === 'customer' ? 'me' : message.sender_role === 'system' ? 'system' : ''}`}>{message.body}</div>
+            ))}
+          </div>
+          <div className="row">
+            <input value={chatText} onChange={(e) => setChatText(e.target.value)} placeholder="Escribe un mensaje" />
+            <button className="btn" disabled={busy} onClick={onSend}>Enviar</button>
+          </div>
+        </section>
+      )}
+
+      {job.status === 'completed' && job.dispute_status !== 'open' && (
+        <section className="card stack">
+          <h3>¿Quedó bien el trabajo?</h3>
+          <button className="btn block" disabled={busy} onClick={onConfirm}>Confirmar trabajo terminado</button>
+          <textarea value={dispute} onChange={(e) => setDispute(e.target.value)} placeholder="Si algo salió mal, cuéntanos" />
+          <button className="btn ghost block" disabled={busy} onClick={() => onDispute(dispute)}>Abrir disputa</button>
+        </section>
+      )}
+
+      {['completed', 'released'].includes(job.status) && !customerReview && (
+        <section className="card stack">
+          <h3>Califica al plomero</h3>
+          <div className="stars">{[1, 2, 3, 4, 5].map((n) => <button key={n} className={n <= stars ? 'on' : ''} onClick={() => setStars(n)}>★</button>)}</div>
+          <input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Comentario opcional" />
+          <button className="btn block" disabled={busy} onClick={onReview}>Enviar calificación</button>
+        </section>
+      )}
+
+    </div>
+  );
+}
