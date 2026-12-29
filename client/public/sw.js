@@ -1,4 +1,4 @@
-const CACHE = 'repara24-shell-v1';
+const CACHE = 'repara24-shell-v2';
 const SHELL = ['/', '/cliente', '/plomero', '/admin', '/manifest.webmanifest', '/logo-repara24.jpg', '/icon-192.png'];
 
 self.addEventListener('install', (event) => {

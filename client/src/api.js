@@ -1,5 +1,5 @@
 export async function api(path, options = {}) {
-  const response = await fetch(path, options);
+  const response = await fetch(path, { ...options, credentials: 'include' });
   const text = await response.text();
   let data = null;
   try {
@@ -8,7 +8,9 @@ export async function api(path, options = {}) {
     data = { error: text };
   }
   if (!response.ok) {
-    throw new Error(data?.error || 'No se pudo completar la acción.');
+    const error = new Error(data?.error || 'No se pudo completar la acción.');
+    error.status = response.status;
+    throw error;
   }
   return data;
 }
@@ -51,4 +53,8 @@ export function nextDays(count = 6) {
     const label = date.toLocaleDateString('es-MX', { weekday: 'short', day: 'numeric', month: 'short' });
     return { iso, label };
   });
+}
+
+export function whatsappShareUrl(text) {
+  return `https://wa.me/?text=${encodeURIComponent(text)}`;
 }

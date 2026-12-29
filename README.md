@@ -2,7 +2,7 @@
 
 Plomería de confianza. MVP del piloto en Querétaro.
 
-La app abre sin registro. Arriba y abajo puedes cambiar entre **Cliente**, **Plomero** y **Admin** para probar el flujo completo en el teléfono.
+La app del cliente abre sin registro. El panel de operador y la app del plomero piden autenticación.
 
 ## Cómo correrla
 
@@ -14,19 +14,32 @@ npm start
 
 Queda en `http://localhost:3000`.
 
+## Accesos del piloto
+
+- **Admin** (`/admin`): contraseña en `ADMIN_PASSWORD`. Si `NODE_ENV` no es `production` y no hay variable, el servidor acepta `repara24-dev`. En producción, sin `ADMIN_PASSWORD`, el login se rechaza.
+- **Plomeros demo** (`/plomero`): teléfono + PIN `1234`.
+  - Carlos Méndez · `4428001001`
+  - Luis Hernández · `4428001002`
+  - Miguel Ángel Soto · `4428001003`
+  - Roberto Vargas · `4428001004`
+
+Los plomeros nuevos eligen su PIN de 4 dígitos al registrarse.
+
 ## Despliegue
 
 La app es un servidor Node 22 con Express. El build es `npm ci && npm run build` y el arranque es `npm start`. Escucha en `PORT` (3000 si no se define).
 
 Los datos viven en un archivo SQLite (`data/repara24.sqlite`) y las fotos en `uploads/`. En Render puedes usar `render.yaml`, que monta un disco en `/var/data` y guarda ahí la base y las fotos. Railway puede construir el `Dockerfile`. Vercel no encaja bien: necesita un proceso largo y disco persistente, no funciones serverless.
 
+Configura `ADMIN_PASSWORD` en producción. El healthcheck es `GET /api/health` y consulta SQLite. El operador autenticado puede descargar un respaldo en `GET /api/admin/backup`.
+
 Sin llaves de Stripe o de IA, el piloto usa el pago demo y el motor local de diagnóstico. Si configuras `OPENAI_API_KEY` o `ANTHROPIC_API_KEY`, el diagnóstico usa ese modelo. Si configuras `STRIPE_SECRET_KEY`, el cobro puede ir por Stripe Checkout en MXN.
 
 ## Flujo de prueba
 
-1. En Cliente, pide un plomero, marca el pin en Zibatá, describe el problema, contesta el diagnóstico, sube una foto y paga con **Pagar ahora (Modo Piloto / Demo)**.
-2. Cambia a Plomero, entra como Carlos Méndez, acepta el servicio, avanza el trabajo, manda un adicional si hace falta y sube la foto de cierre.
+1. En Cliente, pide un plomero, marca el pin en Zibatá, describe el problema, contesta el diagnóstico, sube una foto y paga con **Pagar ahora (Modo Piloto / Demo)**. Comparte el folio por WhatsApp si quieres guardarlo.
+2. Cambia a Plomero, entra con `4428001001` y PIN `1234`, acepta el servicio, avanza el trabajo, manda un adicional si hace falta y sube la foto de cierre.
 3. Vuelve a Cliente, aprueba el adicional si lo hubo, confirma el trabajo, califica y revisa el folio de garantía.
-4. En Admin revisa comisiones, catálogo, verificación, disputas, SPEI y la pestaña Omnicanal.
+4. En Admin entra con la contraseña de operador y revisa comisiones, catálogo, verificación, disputas, SPEI y la pestaña Omnicanal.
 
 Los datos de prueba se pueden restaurar desde Admin.
