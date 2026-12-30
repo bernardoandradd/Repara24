@@ -3,6 +3,7 @@ import { db, nowIso, uid } from './db.js';
 
 export const ADMIN_COOKIE = 'repara24_admin';
 export const PLUMBER_COOKIE = 'repara24_plumber';
+export const CUSTOMER_COOKIE = 'repara24_customer';
 export const SESSION_DAYS = 14;
 const SESSION_MS = SESSION_DAYS * 24 * 60 * 60 * 1000;
 const DEV_ADMIN_PASSWORD = 'repara24-dev';
@@ -57,6 +58,20 @@ export function isFourDigitPin(pin) {
   return /^\d{4}$/.test(String(pin || ''));
 }
 
+export function isMexicanPhone(phone) {
+  const digits = normalizePhone(phone);
+  return /^[2-9]\d{9}$/.test(digits);
+}
+
+export function normalizeCustomerName(name) {
+  return String(name || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+}
+
+export function isValidCustomerName(name) {
+  const value = normalizeCustomerName(name);
+  return value.length >= 2 && /[\p{L}]/u.test(value);
+}
+
 export function parseCookies(header) {
   const out = {};
   if (!header) return out;
@@ -99,21 +114,25 @@ export function readBearer(req) {
   return match ? match[1].trim() : '';
 }
 
-export function readRequestToken(req, cookieName) {
-  const bearer = readBearer(req);
-  if (bearer) return bearer;
+export function readCookieToken(req, cookieName) {
   const cookies = parseCookies(req.headers.cookie);
   return cookies[cookieName] || '';
 }
 
-export function createSession({ role, plumberId = null }) {
+export function readRequestToken(req, cookieName) {
+  const bearer = readBearer(req);
+  if (bearer) return bearer;
+  return readCookieToken(req, cookieName);
+}
+
+export function createSession({ role, plumberId = null, customerId = null }) {
   const token = crypto.randomBytes(32).toString('hex');
   const created = nowIso();
   const expires = new Date(Date.now() + SESSION_MS).toISOString();
   db.prepare(
-    `INSERT INTO sessions (id, token_hash, role, plumber_id, created_at, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(uid('ses'), hashToken(token), role, plumberId, created, expires);
+    `INSERT INTO sessions (id, token_hash, role, plumber_id, customer_id, created_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(uid('ses'), hashToken(token), role, plumberId, customerId, created, expires);
   return { token, expires_at: expires };
 }
 
@@ -122,9 +141,13 @@ export function destroySession(token) {
   db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(token));
 }
 
-export function destroySessionsFor({ role, plumberId = null }) {
+export function destroySessionsFor({ role, plumberId = null, customerId = null }) {
   if (role === 'plumber' && plumberId) {
     db.prepare('DELETE FROM sessions WHERE role = ? AND plumber_id = ?').run(role, plumberId);
+    return;
+  }
+  if (role === 'customer' && customerId) {
+    db.prepare('DELETE FROM sessions WHERE role = ? AND customer_id = ?').run(role, customerId);
     return;
   }
   db.prepare('DELETE FROM sessions WHERE role = ?').run(role);
@@ -158,5 +181,12 @@ export function findPlumberByPhone(phone) {
   const wanted = normalizePhone(phone);
   if (wanted.length < 10) return null;
   const rows = db.prepare('SELECT * FROM plumbers').all();
+  return rows.find((row) => normalizePhone(row.phone) === wanted) || null;
+}
+
+export function findCustomerByPhone(phone) {
+  const wanted = normalizePhone(phone);
+  if (wanted.length < 10) return null;
+  const rows = db.prepare('SELECT * FROM customers').all();
   return rows.find((row) => normalizePhone(row.phone) === wanted) || null;
 }

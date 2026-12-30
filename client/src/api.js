@@ -1,5 +1,7 @@
 export async function api(path, options = {}) {
-  const response = await fetch(path, { ...options, credentials: 'include' });
+  const headers = { ...(options.headers || {}) };
+  if (options.jobToken) headers['X-Job-Token'] = options.jobToken;
+  const response = await fetch(path, { ...options, headers, credentials: 'include' });
   const text = await response.text();
   let data = null;
   try {

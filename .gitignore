@@ -3,6 +3,7 @@ client/dist/
 data/*.sqlite
 data/*.sqlite-*
 data/backup-tmp-*.sqlite
+data/private/
 client/dist/
 uploads/*
 !uploads/.gitkeep

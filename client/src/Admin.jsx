@@ -24,6 +24,8 @@ export default function Admin({ boot, onReset }) {
   const [busy, setBusy] = useState(false);
   const [fees, setFees] = useState(boot.settings);
   const [speiRef, setSpeiRef] = useState({});
+  const [resetConfirm, setResetConfirm] = useState('');
+  const [pendingDelete, setPendingDelete] = useState(null);
 
   async function loadSession() {
     const next = await api('/api/admin/session');
@@ -200,6 +202,8 @@ export default function Admin({ boot, onReset }) {
               </div>
               <p className="small muted">{job.customer?.name} · {job.zone} · {job.plumber?.name || 'Sin plomero'} · {job.total_mxn ? mxn(job.total_mxn) : 'Sin cobro'}</p>
               {job.warranty_folio ? <p className="small">Garantía {job.warranty_folio}</p> : null}
+              {job.customer?.phone ? <p className="small">Tel. {job.customer.phone}</p> : null}
+              {job.address ? <p className="small muted">{job.address}</p> : null}
               {job.dispute_status === 'open' ? (
                 <div className="stack">
                   <p>{job.dispute_reason}</p>
@@ -209,9 +213,30 @@ export default function Admin({ boot, onReset }) {
                   </div>
                 </div>
               ) : null}
+              <div className="row">
+                {!['completed', 'released', 'cancelled'].includes(job.status) ? (
+                  <button className="btn ghost" onClick={() => run(() => api(`/api/admin/jobs/${job.id}/cancel`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: 'Cancelado por el operador' }) }), 'Servicio cancelado.')}>Cancelar</button>
+                ) : null}
+                <button className="btn danger" onClick={() => setPendingDelete({ type: 'job', id: job.id, label: job.service_name || job.id })}>Eliminar servicio</button>
+              </div>
             </article>
           ))}
-          <button className="btn ghost" onClick={() => run(async () => { await api('/api/admin/reset-seed', { method: 'POST' }); onReset?.(); }, 'Datos del piloto restaurados.')}>Restaurar datos de prueba</button>
+          <section className="card stack danger-zone">
+            <h2>Restaurar datos de prueba</h2>
+            <p className="small muted">Esto borra servicios, plomeros y leads actuales y vuelve a cargar el piloto. Escribe RESTAURAR para confirmar.</p>
+            <input value={resetConfirm} onChange={(e) => setResetConfirm(e.target.value)} placeholder="Escribe RESTAURAR" />
+            <button
+              className="btn danger"
+              disabled={busy || resetConfirm !== 'RESTAURAR'}
+              onClick={() => run(async () => {
+                await api('/api/admin/reset-seed', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirm: 'RESTAURAR' }) });
+                setResetConfirm('');
+                onReset?.();
+              }, 'Datos del piloto restaurados.')}
+            >
+              Restaurar datos de prueba
+            </button>
+          </section>
         </div>
       )}
 
@@ -239,6 +264,7 @@ export default function Admin({ boot, onReset }) {
               <div className="row">
                 <button className="btn" onClick={() => run(() => api(`/api/admin/plumbers/${plumber.id}/verify`, { method: 'POST' }), 'Plomero verificado.')}>Aprobar</button>
                 <button className="btn ghost" onClick={() => run(() => api(`/api/admin/plumbers/${plumber.id}/suspend`, { method: 'POST' }), 'Plomero suspendido.')}>Suspender</button>
+                <button className="btn danger" onClick={() => setPendingDelete({ type: 'plumber', id: plumber.id, label: plumber.name })}>Eliminar plomero</button>
               </div>
             </article>
           ))}
@@ -306,11 +332,37 @@ export default function Admin({ boot, onReset }) {
                 <div>{lead.name} · {lead.phone_masked}</div>
                 <p className="small">{lead.message}</p>
                 <p className="small muted">Servicio {lead.job_id}</p>
+                <button className="btn danger" onClick={() => setPendingDelete({ type: 'lead', id: lead.id, label: lead.name || lead.id })}>Eliminar lead</button>
               </article>
             ))}
           </section>
         </div>
       )}
+
+      {pendingDelete ? (
+        <section className="card stack confirm-box">
+          <h3>Eliminar {pendingDelete.label}</h3>
+          <p className="small muted">Esta acción no se puede deshacer. El resto de la base se queda igual.</p>
+          <div className="row">
+            <button
+              className="btn danger"
+              disabled={busy}
+              onClick={() => run(async () => {
+                const path = pendingDelete.type === 'job'
+                  ? `/api/admin/jobs/${pendingDelete.id}`
+                  : pendingDelete.type === 'lead'
+                    ? `/api/admin/leads/${pendingDelete.id}`
+                    : `/api/admin/plumbers/${pendingDelete.id}`;
+                await api(path, { method: 'DELETE' });
+                setPendingDelete(null);
+              }, 'Registro eliminado.')}
+            >
+              Sí, eliminar
+            </button>
+            <button className="btn ghost" onClick={() => setPendingDelete(null)}>Cancelar</button>
+          </div>
+        </section>
+      ) : null}
     </main>
   );
 }
