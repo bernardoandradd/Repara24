@@ -1,15 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { Link, Route, Routes, useLocation } from 'react-router-dom';
 import { api } from './api.js';
 import Cliente from './Cliente.jsx';
 import Plomero from './Plomero.jsx';
 import Admin from './Admin.jsx';
 import { LoadingState, ToastProvider, useToast } from './Toast.jsx';
 
-const ROLE_PATH = { cliente: '/cliente', plomero: '/plomero', admin: '/admin' };
-
 function AppShell() {
-  const navigate = useNavigate();
   const location = useLocation();
   const toast = useToast();
   const [boot, setBoot] = useState(null);
@@ -31,13 +28,8 @@ function AppShell() {
   }, []);
 
   useEffect(() => {
-    localStorage.setItem('repara24_role', role);
     window.scrollTo(0, 0);
   }, [role]);
-
-  function go(nextRole) {
-    navigate(ROLE_PATH[nextRole]);
-  }
 
   if (error) {
     return <div className="page"><p className="error">{error}</p></div>;
@@ -52,31 +44,33 @@ function AppShell() {
   }
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell role-${role}`}>
       <header className="topbar">
         <div className="brand-row">
-          <img className="brand-logo" src="/logo-repara24.jpg" alt="Repara24, plomería de confianza" />
-          <span className="pilot-chip">Querétaro</span>
-        </div>
-        <div className="role-switch" role="tablist" aria-label="Cambiar rol de demostración">
-          <button className={role === 'cliente' ? 'active' : ''} onClick={() => go('cliente')}>Cliente</button>
-          <button className={role === 'plomero' ? 'active' : ''} onClick={() => go('plomero')}>Plomero</button>
-          <button className={role === 'admin' ? 'active' : ''} onClick={() => go('admin')}>Admin</button>
+          <Link to={role === 'cliente' ? '/' : `/${role}`} className="brand-link">
+            <img className="brand-logo" src="/logo-repara24.jpg" alt="Repara24, plomería de confianza" />
+          </Link>
+          <span className="pilot-chip">{role === 'admin' ? 'Operador' : role === 'plomero' ? 'Plomero' : 'Querétaro'}</span>
         </div>
       </header>
 
       <Routes>
-        <Route path="/" element={<Navigate to="/cliente" replace />} />
+        <Route path="/" element={<Cliente boot={boot} />} />
         <Route path="/cliente" element={<Cliente boot={boot} />} />
         <Route path="/plomero" element={<Plomero boot={boot} />} />
         <Route path="/admin" element={<Admin boot={boot} onReset={() => api('/api/bootstrap').then(setBoot)} />} />
       </Routes>
 
-      <nav className="bottom-nav" aria-label="Roles">
-        <button className={role === 'cliente' ? 'active' : ''} onClick={() => go('cliente')}>Cliente</button>
-        <button className={role === 'plomero' ? 'active' : ''} onClick={() => go('plomero')}>Plomero</button>
-        <button className={role === 'admin' ? 'active' : ''} onClick={() => go('admin')}>Admin</button>
-      </nav>
+      {role === 'cliente' ? (
+        <footer className="site-footer">
+          <p>Repara24 · Plomería de confianza en Querétaro</p>
+          <Link to="/plomero">Soy plomero</Link>
+        </footer>
+      ) : (
+        <footer className="site-footer">
+          <Link to="/">Volver al inicio</Link>
+        </footer>
+      )}
     </div>
   );
 }

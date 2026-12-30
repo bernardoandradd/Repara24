@@ -61,7 +61,11 @@ export default function Plomero({ boot }) {
   }
 
   useEffect(() => {
-    loadSession().catch((err) => {
+    loadSession().then((next) => {
+      if (next?.suspended) {
+        setError(next.error || 'Tu cuenta está suspendida. Habla con el operador del piloto.');
+      }
+    }).catch((err) => {
       setError(err.message);
       toast.error(err.message);
     });
@@ -78,7 +82,14 @@ export default function Plomero({ boot }) {
 
   useEffect(() => {
     if (!session?.authenticated) return undefined;
-    const timer = setInterval(() => refresh().catch(() => {}), 2500);
+    const timer = setInterval(() => refresh().catch((err) => {
+      if (err.status === 401 || err.status === 403) {
+        setSession({ authenticated: false, plumber: null });
+        setRadar(null);
+        setWallet(null);
+        setError(err.message);
+      }
+    }), 2500);
     return () => clearInterval(timer);
   }, [session?.authenticated, selected?.id, tab, plumberId]);
 

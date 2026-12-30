@@ -7,11 +7,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT = path.resolve(__dirname, '..');
 export const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, 'data');
 export const UPLOAD_DIR = process.env.UPLOAD_DIR || path.join(ROOT, 'uploads');
+export const PRIVATE_DIR = process.env.PRIVATE_DIR || path.join(DATA_DIR, 'private');
 export const SEED_UPLOAD_DIR = path.join(ROOT, 'uploads');
 export const DB_PATH = path.join(DATA_DIR, 'repara24.sqlite');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+fs.mkdirSync(PRIVATE_DIR, { recursive: true });
 
 export const db = new DatabaseSync(DB_PATH);
 
@@ -178,6 +180,7 @@ db.exec(`
     token_hash TEXT NOT NULL UNIQUE,
     role TEXT NOT NULL,
     plumber_id TEXT,
+    customer_id TEXT,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
   );
@@ -194,17 +197,35 @@ function migrate() {
   if (!plumberCols.includes('pin_hash')) {
     db.exec('ALTER TABLE plumbers ADD COLUMN pin_hash TEXT');
   }
+  const jobCols = columnNames('jobs');
+  if (!jobCols.includes('access_token_hash')) {
+    db.exec('ALTER TABLE jobs ADD COLUMN access_token_hash TEXT');
+  }
+  if (!jobCols.includes('cancelled_at')) {
+    db.exec('ALTER TABLE jobs ADD COLUMN cancelled_at TEXT');
+  }
+  if (!jobCols.includes('cancel_reason')) {
+    db.exec('ALTER TABLE jobs ADD COLUMN cancel_reason TEXT');
+  }
+  const sessionCols = columnNames('sessions');
+  if (sessionCols.length && !sessionCols.includes('customer_id')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN customer_id TEXT');
+  }
   db.exec(`
     CREATE TABLE IF NOT EXISTS sessions (
       id TEXT PRIMARY KEY,
       token_hash TEXT NOT NULL UNIQUE,
       role TEXT NOT NULL,
       plumber_id TEXT,
+      customer_id TEXT,
       created_at TEXT NOT NULL,
       expires_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
     CREATE INDEX IF NOT EXISTS idx_sessions_plumber ON sessions(plumber_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_customer ON sessions(customer_id);
+    CREATE INDEX IF NOT EXISTS idx_jobs_customer ON jobs(customer_id);
+    CREATE INDEX IF NOT EXISTS idx_jobs_folio ON jobs(warranty_folio);
   `);
 }
 

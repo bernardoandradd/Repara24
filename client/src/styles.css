@@ -27,9 +27,11 @@ button { cursor: pointer; }
 img { max-width: 100%; display: block; }
 a { color: var(--pink); }
 
-.app-shell { min-height: 100vh; padding-bottom: 88px; }
+.app-shell { min-height: 100vh; padding-bottom: 28px; }
+.app-shell.role-plomero, .app-shell.role-admin { padding-bottom: 28px; }
+.brand-link { display: inline-flex; }
 .topbar {
-  position: sticky; top: 0; z-index: 40;
+  position: sticky; top: 0; z-index: 1200;
   background: var(--navy); color: white;
   padding: 10px 14px 12px;
   border-bottom: 3px solid var(--pink);
@@ -203,8 +205,12 @@ textarea { min-height: 96px; resize: vertical; }
 .badge.ok { background: #dcf5ea; color: #065f46; }
 .badge.warn { background: #ffedd5; color: #9a3412; }
 
-.map-wrap { border-radius: 18px; overflow: hidden; border: 1.5px solid var(--navy); }
+.map-wrap { position: relative; z-index: 1; border-radius: 18px; overflow: hidden; border: 1.5px solid var(--navy); isolation: isolate; }
 .map { height: 100%; width: 100%; }
+.map-wrap .leaflet-pane,
+.map-wrap .leaflet-top,
+.map-wrap .leaflet-bottom,
+.map-wrap .leaflet-control { z-index: 1; }
 .map-pin span {
   display: block; width: 18px; height: 18px; border-radius: 50%; background: var(--pink);
   border: 3px solid white; box-shadow: 0 0 0 2px var(--navy);
@@ -304,7 +310,7 @@ pre.copy {
 
 .toast-stack {
   position: fixed; left: 12px; right: 12px; top: calc(10px + env(safe-area-inset-top));
-  z-index: 80; display: grid; gap: 8px; pointer-events: none;
+  z-index: 1300; display: grid; gap: 8px; pointer-events: none;
 }
 .toast {
   pointer-events: auto;
@@ -318,6 +324,22 @@ pre.copy {
 .whatsapp-share { margin-top: 12px; text-decoration: none; display: grid; place-items: center; }
 .warranty .btn { color: white; }
 
+.site-footer {
+  width: min(980px, 100%);
+  margin: 8px auto 20px;
+  padding: 8px 16px 20px;
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: center;
+  color: var(--muted);
+  font-size: 13px;
+}
+.site-footer a { color: var(--navy); font-weight: 750; text-decoration: none; }
+.site-footer p { margin: 0; }
+.danger-zone { border-color: #fecdd3; }
+.confirm-box { background: #fff1f2; border-radius: 16px; padding: 12px; }
+
 @media (max-width: 430px) {
   .page { padding: 12px; }
   .display { font-size: 28px; }
@@ -327,8 +349,9 @@ pre.copy {
   .hero h1 { font-size: 30px; }
   .card { padding: 14px; border-radius: 18px; }
   .price { font-size: 30px; }
-  .role-switch button, .bottom-nav button { padding: 10px 4px; font-size: 13px; }
-  .tabs { overflow-x: auto; flex-wrap: nowrap; padding-bottom: 4px; }
+  .site-footer { flex-direction: column; align-items: flex-start; padding: 8px 12px 24px; }
+  .tabs { overflow: visible; flex-wrap: wrap; }
+  .tabs button { flex: 1 1 calc(50% - 6px); }
   .spread { flex-wrap: wrap; }
   input, textarea, select, .btn { min-height: 46px; }
   .stamp { padding: 12px; }

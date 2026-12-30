@@ -9,6 +9,7 @@ import {
   db,
   UPLOAD_DIR,
   SEED_UPLOAD_DIR,
+  PRIVATE_DIR,
   DATA_DIR,
   ROOT,
   nowIso,
@@ -30,15 +31,20 @@ import { feeBreakdown, listServices, matchCatalog, validateFeeSettings } from '.
 import {
   ADMIN_COOKIE,
   PLUMBER_COOKIE,
+  CUSTOMER_COOKIE,
   resolveAdminPassword,
   hashPin,
   verifyPin,
   safeEqual,
   normalizePhone,
   isFourDigitPin,
+  isMexicanPhone,
+  isValidCustomerName,
+  normalizeCustomerName,
   setSessionCookie,
   clearSessionCookie,
   readRequestToken,
+  readCookieToken,
   createSession,
   destroySession,
   destroySessionsFor,
@@ -46,19 +52,50 @@ import {
   purgeExpiredSessions,
   ensureDemoPins,
   findPlumberByPhone,
+  findCustomerByPhone,
 } from './auth.js';
+import {
+  applySecurityHeaders,
+  clientIp,
+  peekRateLimit,
+  hitRateLimit,
+  clearRateLimit,
+  sendRateLimited,
+  validateUploadedImage,
+  discardUpload,
+  assertWhatsappSignature,
+  assertOmnichannelSignature,
+  hashSecret,
+  newAccessToken,
+  tokensMatch,
+} from './security.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
 const MAP_CENTER = { lat: 20.6695, lng: -100.3408 };
-const DEMO_CUSTOMER_ID = 'cust_demo';
+const AUTH_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_FAIL_LIMIT = 5;
+const LOOKUP_FAIL_LIMIT = 8;
+const CANCELLABLE_STATUSES = new Set([
+  'draft',
+  'lead',
+  'quoted',
+  'awaiting_payment',
+  'paid_searching',
+  'accepted',
+  'en_route',
+  'on_site',
+  'awaiting_change_order',
+]);
 
 seedIfEmpty();
 ensureDemoPins();
 purgeExpiredSessions();
+migratePrivateDocuments();
 
 const app = express();
 app.set('trust proxy', 1);
+app.use(applySecurityHeaders);
 app.use(cors({ origin: true, credentials: true }));
 
 const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
@@ -67,13 +104,54 @@ const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
   filename: (_req, file, cb) => {
     const ext = path.extname(file.originalname || '').toLowerCase() || '.jpg';
-    const safe = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.svg', '.heic'].includes(ext) ? ext : '.jpg';
+    const safe = ['.jpg', '.jpeg', '.png', '.webp'].includes(ext) ? ext : '.jpg';
     cb(null, `${Date.now()}-${uid('img')}${safe}`);
   },
 });
+const privateStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => cb(null, PRIVATE_DIR),
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase() || '.jpg';
+    const safe = ['.jpg', '.jpeg', '.png', '.webp'].includes(ext) ? ext : '.jpg';
+    cb(null, `${Date.now()}-${uid('ine')}${safe}`);
+  },
+});
+const imageFilter = (_req, file, cb) => {
+  const ext = path.extname(file.originalname || '').toLowerCase();
+  const mime = String(file.mimetype || '').toLowerCase();
+  const extOk = ['.jpg', '.jpeg', '.png', '.webp'].includes(ext);
+  const mimeOk = ['image/jpeg', 'image/png', 'image/webp', 'image/jpg'].includes(mime);
+  if (!extOk || !mimeOk) {
+    const error = new Error('Solo se aceptan fotos JPEG, PNG o WebP.');
+    error.status = 400;
+    cb(error);
+    return;
+  }
+  cb(null, true);
+};
 const upload = multer({
   storage,
   limits: { fileSize: 8 * 1024 * 1024 },
+  fileFilter: imageFilter,
+});
+const uploadPrivate = multer({
+  storage: privateStorage,
+  limits: { fileSize: 8 * 1024 * 1024 },
+  fileFilter: imageFilter,
+});
+const mixedStorage = multer.diskStorage({
+  destination: (_req, file, cb) => cb(null, file.fieldname === 'ine' ? PRIVATE_DIR : UPLOAD_DIR),
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase() || '.jpg';
+    const safe = ['.jpg', '.jpeg', '.png', '.webp'].includes(ext) ? ext : '.jpg';
+    const prefix = file.fieldname === 'ine' ? 'ine' : 'img';
+    cb(null, `${Date.now()}-${uid(prefix)}${safe}`);
+  },
+});
+const uploadPlumberDocs = multer({
+  storage: mixedStorage,
+  limits: { fileSize: 8 * 1024 * 1024 },
+  fileFilter: imageFilter,
 });
 
 function publicBase(req) {
@@ -95,11 +173,125 @@ function backupStamp() {
   }).format(new Date()).replace(/-/g, '');
 }
 
+function plumberIneApiPath(plumberId, role = 'plumber') {
+  return role === 'admin'
+    ? `/api/admin/plumbers/${plumberId}/ine`
+    : `/api/plumbers/${plumberId}/documents/ine`;
+}
+
+function privatePlumberView(row, role = 'plumber') {
+  const view = publicPlumber(row, { includePrivate: true });
+  if (!view) return null;
+  return {
+    ...view,
+    ine_url: row.ine_url ? plumberIneApiPath(row.id, role) : null,
+  };
+}
+
+function storedIneFilename(ineUrl) {
+  const value = String(ineUrl || '');
+  if (!value) return '';
+  if (value.startsWith('private:')) return path.basename(value.slice(8));
+  return path.basename(value);
+}
+
+function resolveInePath(plumber) {
+  const filename = storedIneFilename(plumber?.ine_url);
+  if (!filename) return null;
+  const privatePath = path.join(PRIVATE_DIR, filename);
+  if (fs.existsSync(privatePath)) return privatePath;
+  const uploadPath = path.join(UPLOAD_DIR, filename);
+  if (fs.existsSync(uploadPath)) return uploadPath;
+  const seedPath = path.join(SEED_UPLOAD_DIR, filename);
+  if (fs.existsSync(seedPath)) return seedPath;
+  return null;
+}
+
+function migratePrivateDocuments() {
+  fs.mkdirSync(PRIVATE_DIR, { recursive: true });
+  const seedSrc = path.join(SEED_UPLOAD_DIR, 'seed-ine.svg');
+  const seedDest = path.join(PRIVATE_DIR, 'seed-ine.svg');
+  if (fs.existsSync(seedSrc) && !fs.existsSync(seedDest)) {
+    fs.copyFileSync(seedSrc, seedDest);
+  }
+  const plumbers = db.prepare('SELECT id, ine_url FROM plumbers').all();
+  for (const plumber of plumbers) {
+    const current = String(plumber.ine_url || '');
+    if (!current || current.startsWith('private:')) continue;
+    const filename = storedIneFilename(current);
+    if (!filename) continue;
+    const dest = path.join(PRIVATE_DIR, filename);
+    if (!fs.existsSync(dest)) {
+      const candidates = [
+        path.join(UPLOAD_DIR, filename),
+        path.join(SEED_UPLOAD_DIR, filename),
+      ];
+      const source = candidates.find((candidate) => fs.existsSync(candidate));
+      if (source) fs.copyFileSync(source, dest);
+    }
+    if (UPLOAD_DIR !== SEED_UPLOAD_DIR) {
+      const uploaded = path.join(UPLOAD_DIR, filename);
+      if (fs.existsSync(uploaded) && filename !== 'seed-ine.svg') fs.unlinkSync(uploaded);
+    }
+    db.prepare('UPDATE plumbers SET ine_url = ? WHERE id = ?').run(`private:${filename}`, plumber.id);
+  }
+}
+
+function isBlockedPublicUpload(filename) {
+  const base = path.basename(filename || '');
+  if (!base || base === 'seed-ine.svg') return true;
+  const rows = db.prepare('SELECT ine_url FROM plumbers WHERE ine_url IS NOT NULL').all();
+  return rows.some((row) => storedIneFilename(row.ine_url) === base);
+}
+
+function collectUploadedFiles(req) {
+  const files = [];
+  if (req.file) files.push(req.file);
+  if (req.files) {
+    for (const group of Object.values(req.files)) {
+      if (Array.isArray(group)) files.push(...group);
+    }
+  }
+  return files;
+}
+
+function rejectInvalidImages(req, res) {
+  for (const file of collectUploadedFiles(req)) {
+    const result = validateUploadedImage(file);
+    if (!result.ok) {
+      for (const uploaded of collectUploadedFiles(req)) discardUpload(uploaded);
+      httpError(res, 400, result.error);
+      return false;
+    }
+  }
+  return true;
+}
+
+function savePrivateIne(file) {
+  if (!file) return null;
+  return `private:${file.filename}`;
+}
+
 function attachSessions(req, _res, next) {
   req.adminSession = getSession(readRequestToken(req, ADMIN_COOKIE), 'admin');
-  const plumberSession = getSession(readRequestToken(req, PLUMBER_COOKIE), 'plumber');
+  const plumberToken = readCookieToken(req, PLUMBER_COOKIE) || readRequestToken(req, PLUMBER_COOKIE);
+  const plumberSession = getSession(plumberToken, 'plumber');
   req.plumberSession = plumberSession;
-  req.plumber = plumberSession?.plumber_id ? getPlumber(plumberSession.plumber_id) : null;
+  req.plumberToken = plumberToken;
+  const plumber = plumberSession?.plumber_id ? getPlumber(plumberSession.plumber_id) : null;
+  req.suspendedPlumber = null;
+  if (plumber?.verification === 'suspended') {
+    destroySession(plumberToken);
+    req.plumberSession = null;
+    req.suspendedPlumber = plumber;
+    req.plumber = null;
+  } else {
+    req.plumber = plumber;
+  }
+  const customerToken = readCookieToken(req, CUSTOMER_COOKIE);
+  const customerSession = getSession(customerToken, 'customer');
+  req.customerSession = customerSession;
+  req.customer = customerSession?.customer_id ? getCustomer(customerSession.customer_id) : null;
   next();
 }
 
@@ -109,8 +301,158 @@ function requireAdmin(req, res, next) {
 }
 
 function requirePlumber(req, res, next) {
+  if (req.suspendedPlumber) {
+    return httpError(res, 403, 'Tu cuenta está suspendida. Habla con el operador del piloto.');
+  }
   if (!req.plumber) return httpError(res, 401, 'Entra con tu teléfono y PIN de 4 dígitos.');
   next();
+}
+
+function readJobAccessToken(req) {
+  return String(
+    req.headers['x-job-token'] ||
+    req.query?.token ||
+    req.body?.access_token ||
+    ''
+  ).trim();
+}
+
+function customerCanAccessJob(req, job) {
+  if (!job) return false;
+  if (req.adminSession) return true;
+  if (req.customer && req.customer.id === job.customer_id) return true;
+  return tokensMatch(readJobAccessToken(req), job.access_token_hash);
+}
+
+function requireCustomerJob(req, res, job) {
+  if (!job) {
+    httpError(res, 404, 'Servicio no encontrado');
+    return false;
+  }
+  if (customerCanAccessJob(req, job)) return true;
+  if (!req.customer && !readJobAccessToken(req) && !req.adminSession) {
+    httpError(res, 401, 'Entra con tu teléfono o el enlace privado de tu servicio.');
+    return false;
+  }
+  httpError(res, 404, 'Servicio no encontrado');
+  return false;
+}
+
+function issueCustomerSession(res, customerId) {
+  destroySessionsFor({ role: 'customer', customerId });
+  const session = createSession({ role: 'customer', customerId });
+  setSessionCookie(res, CUSTOMER_COOKIE, session.token);
+  return session;
+}
+
+function upsertCustomer({ name, phone }) {
+  const normalizedPhone = normalizePhone(phone);
+  const normalizedName = normalizeCustomerName(name);
+  let customer = findCustomerByPhone(normalizedPhone);
+  if (!customer) {
+    const id = uid('cust');
+    db.prepare(
+      'INSERT INTO customers (id, name, phone, rating_avg, rating_count, created_at) VALUES (?, ?, ?, 5, 0, ?)'
+    ).run(id, normalizedName, normalizedPhone, nowIso());
+    return getCustomer(id);
+  }
+  db.prepare('UPDATE customers SET name = ?, phone = ? WHERE id = ?').run(
+    normalizedName || customer.name,
+    normalizedPhone,
+    customer.id
+  );
+  return getCustomer(customer.id);
+}
+
+function issueJobAccess(jobId) {
+  const token = newAccessToken();
+  db.prepare('UPDATE jobs SET access_token_hash = ? WHERE id = ?').run(hashSecret(token), jobId);
+  return token;
+}
+
+function serializeCustomerJob(job, extra = {}) {
+  return { ...serializeJob(job, { role: 'customer' }), ...extra };
+}
+
+function authRateKey(kind, req, extra = '') {
+  return `${kind}:${clientIp(req)}${extra ? `:${extra}` : ''}`;
+}
+
+function guardAuthAttempt(req, res, key, limit, message) {
+  const current = peekRateLimit(key, limit, AUTH_WINDOW_MS);
+  if (current.blocked) {
+    sendRateLimited(res, current.retryAfter, message);
+    return false;
+  }
+  return true;
+}
+
+function recordAuthFailure(key, limit) {
+  return hitRateLimit(key, limit, AUTH_WINDOW_MS);
+}
+
+function sendPrivateFile(res, filePath) {
+  if (!filePath || !fs.existsSync(filePath)) {
+    return httpError(res, 404, 'Archivo no encontrado.');
+  }
+  const ext = path.extname(filePath).toLowerCase();
+  const types = {
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.png': 'image/png',
+    '.webp': 'image/webp',
+    '.svg': 'image/svg+xml',
+  };
+  res.setHeader('Content-Type', types[ext] || 'application/octet-stream');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  return res.sendFile(filePath);
+}
+
+function deleteJobGraph(jobId) {
+  const photos = jobPhotos(jobId);
+  db.exec('BEGIN');
+  try {
+    db.prepare('DELETE FROM reviews WHERE job_id = ?').run(jobId);
+    db.prepare('DELETE FROM messages WHERE job_id = ?').run(jobId);
+    db.prepare('DELETE FROM change_orders WHERE job_id = ?').run(jobId);
+    db.prepare('DELETE FROM job_photos WHERE job_id = ?').run(jobId);
+    db.prepare('DELETE FROM payouts WHERE job_id = ?').run(jobId);
+    db.prepare('DELETE FROM omnichannel_leads WHERE job_id = ?').run(jobId);
+    db.prepare('DELETE FROM jobs WHERE id = ?').run(jobId);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  for (const photo of photos) {
+    const filename = path.basename(photo.url || '');
+    if (!filename || filename.startsWith('seed-') || filename.startsWith('plumber-')) continue;
+    const filePath = path.join(UPLOAD_DIR, filename);
+    if (fs.existsSync(filePath)) fs.unlink(filePath, () => {});
+  }
+}
+
+function cancelJobRecord(job, { reason, actor }) {
+  if (!CANCELLABLE_STATUSES.has(job.status)) {
+    const error = new Error('Este servicio ya no se puede cancelar. Si el trabajo terminó, abre una disputa.');
+    error.status = 400;
+    throw error;
+  }
+  const refunded = job.payment_status === 'held';
+  db.prepare(
+    `UPDATE jobs SET status = 'cancelled', payment_status = ?, cancelled_at = ?, cancel_reason = ?, dispute_status = CASE WHEN dispute_status = 'open' THEN 'resolved_refund' ELSE dispute_status END
+     WHERE id = ?`
+  ).run(refunded ? 'refunded' : job.payment_status, nowIso(), reason || null, job.id);
+  const who = actor === 'admin' ? 'El operador' : 'El cliente';
+  addMessage(
+    job.id,
+    'system',
+    refunded
+      ? `${who} canceló el servicio. El pago demo se reembolsó y ya no se buscará plomero.`
+      : `${who} canceló el servicio.`
+  );
+  return getJob(job.id);
 }
 
 function plumberOwnsJob(plumber, job) {
@@ -317,6 +659,8 @@ function serializeJob(job, viewer = {}) {
     warranty_until: job.warranty_until,
     dispute_reason: job.dispute_reason,
     dispute_status: job.dispute_status,
+    cancelled_at: job.cancelled_at,
+    cancel_reason: job.cancel_reason,
     channel: job.channel,
     eta_minutes: job.eta_minutes,
     created_at: job.created_at,
@@ -334,6 +678,7 @@ function serializeJob(job, viewer = {}) {
           rating_avg: customer.rating_avg,
           rating_count: customer.rating_count,
           phone_masked: maskPhone(customer.phone),
+          ...(viewer.role === 'admin' ? { phone: customer.phone } : {}),
         }
       : null,
     plumber: plumber
@@ -437,12 +782,31 @@ app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), (req
   res.json({ received: true });
 });
 
-app.use(express.json({ limit: '2mb' }));
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({
+  limit: '2mb',
+  verify: (req, _res, buf) => {
+    req.rawBody = buf;
+  },
+}));
+app.use(express.urlencoded({
+  extended: true,
+  verify: (req, _res, buf) => {
+    req.rawBody = buf;
+  },
+}));
+app.use('/uploads', (req, res, next) => {
+  if (isBlockedPublicUpload(req.path)) {
+    return res.status(404).json({ error: 'Archivo no encontrado.' });
+  }
+  next();
+});
 app.use('/uploads', express.static(UPLOAD_DIR));
 if (SEED_UPLOAD_DIR !== UPLOAD_DIR) {
   app.use('/uploads', express.static(SEED_UPLOAD_DIR));
 }
+app.use('/uploads', (_req, res) => {
+  res.status(404).json({ error: 'Archivo no encontrado.' });
+});
 
 app.use(attachSessions);
 
@@ -473,11 +837,20 @@ app.get('/api/health', (_req, res) => {
 app.post('/api/admin/login', (req, res) => {
   const resolved = resolveAdminPassword();
   if (!resolved.ok) return httpError(res, 503, resolved.error);
+  const key = authRateKey('admin', req);
+  if (!guardAuthAttempt(req, res, key, AUTH_FAIL_LIMIT, 'Demasiados intentos de acceso de operador. Espera unos minutos e inténtalo de nuevo.')) {
+    return;
+  }
   const password = String(req.body?.password || '');
   if (!password) return httpError(res, 400, 'Escribe la contraseña de operador.');
   if (!safeEqual(password, resolved.password)) {
+    const failed = recordAuthFailure(key, AUTH_FAIL_LIMIT);
+    if (failed.blocked) {
+      return sendRateLimited(res, failed.retryAfter, 'Demasiados intentos de acceso de operador. Espera unos minutos e inténtalo de nuevo.');
+    }
     return httpError(res, 401, 'La contraseña de operador no es correcta.');
   }
+  clearRateLimit(key);
   destroySessionsFor({ role: 'admin' });
   const session = createSession({ role: 'admin' });
   setSessionCookie(res, ADMIN_COOKIE, session.token);
@@ -533,13 +906,22 @@ app.post('/api/plumbers/login', (req, res) => {
   const pin = String(req.body?.pin || '');
   if (phone.length < 10) return httpError(res, 400, 'Escribe tu teléfono a 10 dígitos.');
   if (!isFourDigitPin(pin)) return httpError(res, 400, 'El PIN debe tener 4 dígitos.');
+  const key = authRateKey('plumber', req, phone);
+  if (!guardAuthAttempt(req, res, key, AUTH_FAIL_LIMIT, 'Demasiados intentos de PIN. Espera unos minutos e inténtalo de nuevo.')) {
+    return;
+  }
   const plumber = findPlumberByPhone(phone);
   if (!plumber || !verifyPin(pin, plumber.pin_hash)) {
+    const failed = recordAuthFailure(key, AUTH_FAIL_LIMIT);
+    if (failed.blocked) {
+      return sendRateLimited(res, failed.retryAfter, 'Demasiados intentos de PIN. Espera unos minutos e inténtalo de nuevo.');
+    }
     return httpError(res, 401, 'Teléfono o PIN incorrectos.');
   }
   if (plumber.verification === 'suspended') {
     return httpError(res, 403, 'Tu cuenta está suspendida. Habla con el operador del piloto.');
   }
+  clearRateLimit(key);
   destroySessionsFor({ role: 'plumber', plumberId: plumber.id });
   const session = createSession({ role: 'plumber', plumberId: plumber.id });
   setSessionCookie(res, PLUMBER_COOKIE, session.token);
@@ -547,7 +929,7 @@ app.post('/api/plumbers/login', (req, res) => {
     ok: true,
     token: session.token,
     expires_at: session.expires_at,
-    plumber: publicPlumber(plumber, { includePrivate: true }),
+    plumber: privatePlumberView(plumber),
   });
 });
 
@@ -558,14 +940,83 @@ app.post('/api/plumbers/logout', (req, res) => {
 });
 
 app.get('/api/plumbers/session', (req, res) => {
+  if (req.suspendedPlumber) {
+    clearSessionCookie(res, PLUMBER_COOKIE);
+    return res.json({
+      authenticated: false,
+      plumber: null,
+      suspended: true,
+      error: 'Tu cuenta está suspendida. Habla con el operador del piloto.',
+    });
+  }
   res.json({
     authenticated: Boolean(req.plumber),
-    plumber: req.plumber ? publicPlumber(req.plumber, { includePrivate: true }) : null,
+    plumber: req.plumber ? privatePlumberView(req.plumber) : null,
   });
 });
 
 app.get('/api/plumbers/me', requirePlumber, (req, res) => {
-  res.json(publicPlumber(req.plumber, { includePrivate: true }));
+  res.json(privatePlumberView(req.plumber));
+});
+
+app.get('/api/plumbers/:id/documents/ine', (req, res) => {
+  const plumber = getPlumber(req.params.id);
+  if (!plumber) return httpError(res, 404, 'Plomero no encontrado');
+  const isOwner = req.plumber && req.plumber.id === plumber.id;
+  if (!req.adminSession && !isOwner) {
+    return httpError(res, 401, 'No tienes permiso para ver este documento.');
+  }
+  return sendPrivateFile(res, resolveInePath(plumber));
+});
+
+app.get('/api/admin/plumbers/:id/ine', (req, res) => {
+  const plumber = getPlumber(req.params.id);
+  if (!plumber) return httpError(res, 404, 'Plomero no encontrado');
+  return sendPrivateFile(res, resolveInePath(plumber));
+});
+
+app.get('/api/customer/session', (req, res) => {
+  res.json({
+    authenticated: Boolean(req.customer),
+    customer: req.customer
+      ? { id: req.customer.id, name: req.customer.name, phone_masked: maskPhone(req.customer.phone) }
+      : null,
+  });
+});
+
+app.post('/api/customer/logout', (req, res) => {
+  destroySession(readCookieToken(req, CUSTOMER_COOKIE));
+  clearSessionCookie(res, CUSTOMER_COOKIE);
+  res.json({ ok: true });
+});
+
+app.post('/api/customer/lookup', (req, res) => {
+  const key = authRateKey('lookup', req);
+  if (!guardAuthAttempt(req, res, key, LOOKUP_FAIL_LIMIT, 'Demasiados intentos de búsqueda. Espera unos minutos e inténtalo de nuevo.')) {
+    return;
+  }
+  const folio = String(req.body?.folio || '').trim().toUpperCase();
+  const phone = normalizePhone(req.body?.phone);
+  if (!folio) return httpError(res, 400, 'Escribe el folio de tu servicio.');
+  if (!isMexicanPhone(phone)) return httpError(res, 400, 'Escribe tu teléfono a 10 dígitos.');
+  const job = db.prepare('SELECT * FROM jobs WHERE warranty_folio = ?').get(folio);
+  const customer = job ? getCustomer(job.customer_id) : null;
+  if (!job || !customer || normalizePhone(customer.phone) !== phone) {
+    const failed = recordAuthFailure(key, LOOKUP_FAIL_LIMIT);
+    if (failed.blocked) {
+      return sendRateLimited(res, failed.retryAfter, 'Demasiados intentos de búsqueda. Espera unos minutos e inténtalo de nuevo.');
+    }
+    return httpError(res, 404, 'No encontramos un servicio con ese folio y teléfono.');
+  }
+  clearRateLimit(key);
+  issueCustomerSession(res, customer.id);
+  const jobs = db.prepare('SELECT * FROM jobs WHERE customer_id = ? ORDER BY created_at DESC').all(customer.id);
+  res.json({
+    ok: true,
+    customer: { id: customer.id, name: customer.name, phone_masked: maskPhone(customer.phone) },
+    job: serializeCustomerJob(job),
+    jobs: jobs.map((row) => serializeCustomerJob(row)),
+  });
 });
 
 app.get('/api/bootstrap', (_req, res) => {
@@ -573,13 +1024,11 @@ app.get('/api/bootstrap', (_req, res) => {
   res.json(scrubPublicPayload({
     brand: 'Repara24',
     tagline: 'PLOMERÍA DE CONFIANZA',
-    demo_customer_id: DEMO_CUSTOMER_ID,
     stripe_enabled: Boolean(stripe),
     ai_enabled: Boolean(process.env.OPENAI_API_KEY || process.env.ANTHROPIC_API_KEY),
     settings: getSettings(),
     services: listServices({ activeOnly: false }),
     plumbers,
-    customers: db.prepare('SELECT id, name, rating_avg, rating_count FROM customers ORDER BY name').all(),
     map_center: MAP_CENTER,
   }));
 });
@@ -589,20 +1038,10 @@ app.get('/api/services', (_req, res) => {
 });
 
 app.post('/api/jobs', (req, res) => {
-  const customerId = req.body.customer_id || DEMO_CUSTOMER_ID;
-  let customer = getCustomer(customerId);
-  if (!customer) {
-    db.prepare(
-      'INSERT INTO customers (id, name, phone, rating_avg, rating_count, created_at) VALUES (?, ?, ?, 5, 0, ?)'
-    ).run(customerId, req.body.customer_name || 'Cliente', req.body.customer_phone || null, nowIso());
-    customer = getCustomer(customerId);
-  } else if (req.body.customer_name || req.body.customer_phone) {
-    db.prepare('UPDATE customers SET name = COALESCE(?, name), phone = COALESCE(?, phone) WHERE id = ?').run(
-      req.body.customer_name || null,
-      req.body.customer_phone || null,
-      customerId
-    );
-  }
+  const name = req.body.customer_name || req.customer?.name;
+  const phone = req.body.customer_phone || req.customer?.phone;
+  if (!isValidCustomerName(name)) return httpError(res, 400, 'Escribe tu nombre.');
+  if (!isMexicanPhone(phone)) return httpError(res, 400, 'Escribe tu teléfono a 10 dígitos.');
 
   const lat = Number(req.body.lat);
   const lng = Number(req.body.lng);
@@ -611,6 +1050,9 @@ app.post('/api/jobs', (req, res) => {
   }
   const address = String(req.body.address || '').trim();
   if (address.length < 5) return httpError(res, 400, 'Escribe la calle y el número.');
+
+  const customer = upsertCustomer({ name, phone });
+  issueCustomerSession(res, customer.id);
 
   const id = uid('job');
   db.prepare(
@@ -628,7 +1070,8 @@ app.post('/api/jobs', (req, res) => {
     req.body.channel || 'web',
     nowIso()
   );
-  res.status(201).json(serializeJob(getJob(id), { role: 'customer' }));
+  const accessToken = issueJobAccess(id);
+  res.status(201).json(serializeCustomerJob(getJob(id), { access_token: accessToken }));
 });
 
 app.get('/api/jobs', (req, res) => {
@@ -639,6 +1082,7 @@ app.get('/api/jobs', (req, res) => {
     if (!req.adminSession) return httpError(res, 401, 'Inicia sesión de operador para continuar.');
     rows = db.prepare('SELECT * FROM jobs ORDER BY created_at DESC').all();
   } else if (role === 'plumber') {
+    if (req.suspendedPlumber) return httpError(res, 403, 'Tu cuenta está suspendida. Habla con el operador del piloto.');
     if (!req.plumber) return httpError(res, 401, 'Entra con tu teléfono y PIN de 4 dígitos.');
     rows = db
       .prepare(
@@ -648,8 +1092,8 @@ app.get('/api/jobs', (req, res) => {
       )
       .all(req.plumber.id);
   } else {
-    const customerId = req.query.customer_id || DEMO_CUSTOMER_ID;
-    rows = db.prepare('SELECT * FROM jobs WHERE customer_id = ? ORDER BY created_at DESC').all(customerId);
+    if (!req.customer) return httpError(res, 401, 'Entra con tu teléfono o el enlace privado de tu servicio.');
+    rows = db.prepare('SELECT * FROM jobs WHERE customer_id = ? ORDER BY created_at DESC').all(req.customer.id);
   }
   const payload = rows.map((job) => serializeJob(job, { role, plumber_id: req.plumber?.id }));
   res.json(role === 'customer' ? scrubPublicPayload(payload) : payload);
@@ -664,18 +1108,20 @@ app.get('/api/jobs/:id', (req, res) => {
     if (!req.adminSession) return httpError(res, 401, 'Inicia sesión de operador para continuar.');
   }
   if (role === 'plumber') {
+    if (req.suspendedPlumber) return httpError(res, 403, 'Tu cuenta está suspendida. Habla con el operador del piloto.');
     if (!req.plumber) return httpError(res, 401, 'Entra con tu teléfono y PIN de 4 dígitos.');
     if (!plumberCanViewJob(req.plumber, job)) {
       return httpError(res, 403, 'Solo puedes ver tus servicios asignados.');
     }
   }
+  if (role === 'customer' && !requireCustomerJob(req, res, job)) return;
   const payload = serializeJob(job, { role });
   res.json(role === 'customer' ? scrubPublicPayload(payload) : payload);
 });
 
 app.post('/api/jobs/:id/problem', (req, res) => {
   const job = getJob(req.params.id);
-  if (!job) return httpError(res, 404, 'Servicio no encontrado');
+  if (!requireCustomerJob(req, res, job)) return;
   const text = String(req.body.problem_text || '').trim();
   if (text.length < 8) return httpError(res, 400, 'Cuéntanos un poco más del problema.');
   db.prepare('UPDATE jobs SET problem_text = ? WHERE id = ?').run(text, job.id);
@@ -684,7 +1130,7 @@ app.post('/api/jobs/:id/problem', (req, res) => {
 
 app.post('/api/jobs/:id/diagnose', async (req, res) => {
   const job = getJob(req.params.id);
-  if (!job) return httpError(res, 404, 'Servicio no encontrado');
+  if (!requireCustomerJob(req, res, job)) return;
   if (!job.problem_text) return httpError(res, 400, 'Primero describe el problema.');
   try {
     const diagnostic = await runDiagnostic(job.problem_text);
@@ -697,7 +1143,7 @@ app.post('/api/jobs/:id/diagnose', async (req, res) => {
 
 app.post('/api/jobs/:id/answers', (req, res) => {
   const job = getJob(req.params.id);
-  if (!job) return httpError(res, 404, 'Servicio no encontrado');
+  if (!requireCustomerJob(req, res, job)) return;
   const diagnostic = parseJson(job.diagnostic_json, {});
   const answers = Array.isArray(req.body.answers) ? req.body.answers : [];
   if (answers.length < 3) return httpError(res, 400, 'Contesta las preguntas del diagnóstico.');
@@ -713,10 +1159,15 @@ app.post('/api/jobs/:id/photos', upload.single('photo'), (req, res) => {
   const job = getJob(req.params.id);
   if (!job) return httpError(res, 404, 'Servicio no encontrado');
   if (!req.file) return httpError(res, 400, 'Sube una foto del problema.');
+  if (!rejectInvalidImages(req, res)) return;
   const kind = req.body.kind || 'problem';
   if (kind !== 'problem') {
+    if (req.suspendedPlumber) return httpError(res, 403, 'Tu cuenta está suspendida. Habla con el operador del piloto.');
     if (!req.plumber) return httpError(res, 401, 'Entra con tu teléfono y PIN de 4 dígitos.');
     if (!plumberOwnsJob(req.plumber, job)) return httpError(res, 403, 'Solo puedes subir fotos de tus servicios.');
+  } else if (!requireCustomerJob(req, res, job)) {
+    discardUpload(req.file);
+    return;
   }
   const photo = addPhoto(job.id, kind, `/uploads/${req.file.filename}`);
   res.status(201).json({ photo, job: serializeJob(getJob(job.id), { role: req.body.role || 'customer' }) });
@@ -724,7 +1175,7 @@ app.post('/api/jobs/:id/photos', upload.single('photo'), (req, res) => {
 
 app.post('/api/jobs/:id/schedule', (req, res) => {
   const job = getJob(req.params.id);
-  if (!job) return httpError(res, 404, 'Servicio no encontrado');
+  if (!requireCustomerJob(req, res, job)) return;
   const photos = jobPhotos(job.id).filter((p) => p.kind === 'problem');
   if (!photos.length) return httpError(res, 400, 'La foto del problema es obligatoria.');
   if (!req.body.schedule_date || !req.body.schedule_window) {
@@ -749,7 +1200,7 @@ app.post('/api/jobs/:id/schedule', (req, res) => {
 
 app.post('/api/jobs/:id/pay-demo', (req, res) => {
   const job = getJob(req.params.id);
-  if (!job) return httpError(res, 404, 'Servicio no encontrado');
+  if (!requireCustomerJob(req, res, job)) return;
   if (!job.total_mxn) return httpError(res, 400, 'Todavía no hay cotización.');
   const paid = markPaid(job.id, 'demo');
   res.json(serializeJob(paid, { role: 'customer' }));
@@ -757,7 +1208,7 @@ app.post('/api/jobs/:id/pay-demo', (req, res) => {
 
 app.post('/api/jobs/:id/checkout', async (req, res) => {
   const job = getJob(req.params.id);
-  if (!job) return httpError(res, 404, 'Servicio no encontrado');
+  if (!requireCustomerJob(req, res, job)) return;
   if (!job.total_mxn) return httpError(res, 400, 'Todavía no hay cotización.');
   if (!stripe) {
     return res.json({ mode: 'demo', job: serializeJob(job, { role: 'customer' }) });
@@ -794,8 +1245,13 @@ app.get('/api/jobs/:id/messages', (req, res) => {
   const job = getJob(req.params.id);
   if (!job) return httpError(res, 404, 'Servicio no encontrado');
   if (req.query.role === 'plumber') {
+    if (req.suspendedPlumber) return httpError(res, 403, 'Tu cuenta está suspendida. Habla con el operador del piloto.');
     if (!req.plumber) return httpError(res, 401, 'Entra con tu teléfono y PIN de 4 dígitos.');
     if (!plumberOwnsJob(req.plumber, job)) return httpError(res, 403, 'Solo puedes ver el chat de tus servicios.');
+  } else if (req.adminSession) {
+    // Admin can inspect the protected chat.
+  } else if (!requireCustomerJob(req, res, job)) {
+    return;
   }
   res.json(jobMessages(job.id));
 });
@@ -803,12 +1259,15 @@ app.get('/api/jobs/:id/messages', (req, res) => {
 app.post('/api/jobs/:id/messages', (req, res) => {
   const job = getJob(req.params.id);
   if (!job) return httpError(res, 404, 'Servicio no encontrado');
-  if (!job.plumber_id) return httpError(res, 400, 'El chat se abre cuando un plomero acepta.');
   const role = req.body.role === 'plumber' ? 'plumber' : 'customer';
   if (role === 'plumber') {
+    if (req.suspendedPlumber) return httpError(res, 403, 'Tu cuenta está suspendida. Habla con el operador del piloto.');
     if (!req.plumber) return httpError(res, 401, 'Entra con tu teléfono y PIN de 4 dígitos.');
     if (!plumberOwnsJob(req.plumber, job)) return httpError(res, 403, 'Solo puedes escribir en tus servicios.');
+  } else if (!requireCustomerJob(req, res, job)) {
+    return;
   }
+  if (!job.plumber_id) return httpError(res, 400, 'El chat se abre cuando un plomero acepta.');
   const body = String(req.body.body || '').trim();
   if (!body) return httpError(res, 400, 'Escribe un mensaje.');
   const message = addMessage(job.id, role, body);
@@ -818,6 +1277,7 @@ app.post('/api/jobs/:id/messages', (req, res) => {
 app.post('/api/jobs/:id/accept', (req, res) => {
   const job = getJob(req.params.id);
   if (!job) return httpError(res, 404, 'Servicio no encontrado');
+  if (req.suspendedPlumber) return httpError(res, 403, 'Tu cuenta está suspendida. Habla con el operador del piloto.');
   if (!req.plumber) return httpError(res, 401, 'Entra con tu teléfono y PIN de 4 dígitos.');
   const plumber = req.plumber;
   if (!plumber) return httpError(res, 404, 'Plomero no encontrado');
@@ -851,6 +1311,8 @@ app.post('/api/jobs/:id/accept', (req, res) => {
 app.post('/api/jobs/:id/status', upload.single('photo'), (req, res) => {
   const job = getJob(req.params.id);
   if (!job) return httpError(res, 404, 'Servicio no encontrado');
+  if (req.file && !rejectInvalidImages(req, res)) return;
+  if (req.suspendedPlumber) return httpError(res, 403, 'Tu cuenta está suspendida. Habla con el operador del piloto.');
   if (!req.plumber) return httpError(res, 401, 'Entra con tu teléfono y PIN de 4 dígitos.');
   if (!plumberOwnsJob(req.plumber, job)) return httpError(res, 403, 'Solo puedes actualizar tus servicios asignados.');
   const next = req.body.status;
@@ -884,6 +1346,8 @@ app.post('/api/jobs/:id/status', upload.single('photo'), (req, res) => {
 app.post('/api/jobs/:id/change-orders', upload.single('photo'), (req, res) => {
   const job = getJob(req.params.id);
   if (!job) return httpError(res, 404, 'Servicio no encontrado');
+  if (req.file && !rejectInvalidImages(req, res)) return;
+  if (req.suspendedPlumber) return httpError(res, 403, 'Tu cuenta está suspendida. Habla con el operador del piloto.');
   if (!req.plumber) return httpError(res, 401, 'Entra con tu teléfono y PIN de 4 dígitos.');
   if (!plumberOwnsJob(req.plumber, job)) return httpError(res, 403, 'Solo puedes enviar adicionales de tus servicios.');
   if (!['on_site', 'awaiting_change_order'].includes(job.status)) {
@@ -937,8 +1401,12 @@ function payChangeOrder(changeOrderId, mode) {
 
 app.post('/api/change-orders/:id/pay-demo', (req, res) => {
   try {
-    const job = payChangeOrder(req.params.id, 'demo');
-    res.json(serializeJob(job, { role: 'customer' }));
+    const order = db.prepare('SELECT * FROM change_orders WHERE id = ?').get(req.params.id);
+    if (!order) return httpError(res, 404, 'Adicional no encontrado');
+    const job = getJob(order.job_id);
+    if (!requireCustomerJob(req, res, job)) return;
+    const paid = payChangeOrder(req.params.id, 'demo');
+    res.json(serializeJob(paid, { role: 'customer' }));
   } catch (error) {
     httpError(res, 400, error.message);
   }
@@ -947,6 +1415,8 @@ app.post('/api/change-orders/:id/pay-demo', (req, res) => {
 app.post('/api/change-orders/:id/checkout', async (req, res) => {
   const order = db.prepare('SELECT * FROM change_orders WHERE id = ?').get(req.params.id);
   if (!order) return httpError(res, 404, 'Adicional no encontrado');
+  const job = getJob(order.job_id);
+  if (!requireCustomerJob(req, res, job)) return;
   if (!stripe) return res.json({ mode: 'demo' });
   const origin = publicBase(req);
   const session = await stripe.checkout.sessions.create({
@@ -971,6 +1441,8 @@ app.post('/api/change-orders/:id/checkout', async (req, res) => {
 app.post('/api/change-orders/:id/reject', (req, res) => {
   const order = db.prepare('SELECT * FROM change_orders WHERE id = ?').get(req.params.id);
   if (!order) return httpError(res, 404, 'Adicional no encontrado');
+  const job = getJob(order.job_id);
+  if (!requireCustomerJob(req, res, job)) return;
   db.prepare(`UPDATE change_orders SET status = 'rejected' WHERE id = ?`).run(order.id);
   db.prepare(`UPDATE jobs SET status = 'on_site' WHERE id = ?`).run(order.job_id);
   addMessage(order.job_id, 'system', 'El cliente rechazó la orden de adicional. El trabajo original continúa.');
@@ -979,7 +1451,7 @@ app.post('/api/change-orders/:id/reject', (req, res) => {
 
 app.post('/api/jobs/:id/confirm', (req, res) => {
   const job = getJob(req.params.id);
-  if (!job) return httpError(res, 404, 'Servicio no encontrado');
+  if (!requireCustomerJob(req, res, job)) return;
   if (job.status !== 'completed') return httpError(res, 400, 'El trabajo todavía no está marcado como terminado.');
   if (job.dispute_status === 'open') return httpError(res, 400, 'Hay una disputa abierta.');
   const released = releaseJob(job.id, 'El cliente confirmó que el trabajo terminó.');
@@ -988,12 +1460,28 @@ app.post('/api/jobs/:id/confirm', (req, res) => {
 
 app.post('/api/jobs/:id/dispute', (req, res) => {
   const job = getJob(req.params.id);
-  if (!job) return httpError(res, 404, 'Servicio no encontrado');
+  if (!requireCustomerJob(req, res, job)) return;
   const reason = String(req.body.reason || '').trim();
   if (reason.length < 6) return httpError(res, 400, 'Cuéntanos qué pasó.');
   db.prepare(`UPDATE jobs SET dispute_status = 'open', dispute_reason = ? WHERE id = ?`).run(reason, job.id);
   addMessage(job.id, 'system', 'Se abrió una disputa. El pago sigue retenido mientras el operador la revisa.');
   res.json(serializeJob(getJob(job.id), { role: 'customer' }));
+});
+
+app.post('/api/jobs/:id/cancel', (req, res) => {
+  const job = getJob(req.params.id);
+  if (!job) return httpError(res, 404, 'Servicio no encontrado');
+  const asAdmin = Boolean(req.adminSession);
+  if (!asAdmin && !requireCustomerJob(req, res, job)) return;
+  try {
+    const cancelled = cancelJobRecord(job, {
+      reason: String(req.body?.reason || '').trim() || null,
+      actor: asAdmin ? 'admin' : 'customer',
+    });
+    res.json(serializeJob(cancelled, { role: asAdmin ? 'admin' : 'customer' }));
+  } catch (error) {
+    httpError(res, error.status || 400, error.message);
+  }
 });
 
 app.post('/api/jobs/:id/reviews', (req, res) => {
@@ -1004,8 +1492,11 @@ app.post('/api/jobs/:id/reviews', (req, res) => {
   }
   const role = req.body.role === 'plumber' ? 'plumber' : 'customer';
   if (role === 'plumber') {
+    if (req.suspendedPlumber) return httpError(res, 403, 'Tu cuenta está suspendida. Habla con el operador del piloto.');
     if (!req.plumber) return httpError(res, 401, 'Entra con tu teléfono y PIN de 4 dígitos.');
     if (!plumberOwnsJob(req.plumber, job)) return httpError(res, 403, 'Solo puedes calificar a clientes de tus servicios.');
+  } else if (!requireCustomerJob(req, res, job)) {
+    return;
   }
   const stars = Number(req.body.stars);
   if (!Number.isInteger(stars) || stars < 1 || stars > 5) return httpError(res, 400, 'Elige de 1 a 5 estrellas.');
@@ -1038,6 +1529,7 @@ app.get('/api/warranty/:folio', (req, res) => {
 });
 
 app.get('/api/plumber/radar', (req, res) => {
+  if (req.suspendedPlumber) return httpError(res, 403, 'Tu cuenta está suspendida. Habla con el operador del piloto.');
   if (!req.plumber) return httpError(res, 401, 'Entra con tu teléfono y PIN de 4 dígitos.');
   const plumber = req.plumber;
   if (!plumber) return httpError(res, 404, 'Plomero no encontrado');
@@ -1053,13 +1545,14 @@ app.get('/api/plumber/radar', (req, res) => {
     .all(plumber.id)
     .map((job) => serializeJob(job, { role: 'plumber' }));
   res.json({
-    plumber: publicPlumber(plumber, { includePrivate: true }),
+    plumber: privatePlumberView(plumber),
     open_jobs: open,
     active_jobs: mine,
   });
 });
 
 app.post('/api/plumber/:id/online', (req, res) => {
+  if (req.suspendedPlumber) return httpError(res, 403, 'Tu cuenta está suspendida. Habla con el operador del piloto.');
   if (!req.plumber) return httpError(res, 401, 'Entra con tu teléfono y PIN de 4 dígitos.');
   if (req.params.id !== req.plumber.id) return httpError(res, 403, 'Solo puedes cambiar tu propia disponibilidad.');
   const plumber = req.plumber;
@@ -1068,14 +1561,16 @@ app.post('/api/plumber/:id/online', (req, res) => {
     return httpError(res, 403, 'Cuando verifiquen tu INE y CLABE podrás ponerte en línea.');
   }
   db.prepare('UPDATE plumbers SET online = ? WHERE id = ?').run(req.body.online ? 1 : 0, plumber.id);
-  res.json(publicPlumber(getPlumber(plumber.id), { includePrivate: true }));
+  res.json(privatePlumberView(getPlumber(plumber.id)));
 });
 
-app.patch('/api/plumber/:id', upload.fields([{ name: 'photo', maxCount: 1 }, { name: 'ine', maxCount: 1 }]), (req, res) => {
+app.patch('/api/plumber/:id', uploadPlumberDocs.fields([{ name: 'photo', maxCount: 1 }, { name: 'ine', maxCount: 1 }]), (req, res) => {
+  if (req.suspendedPlumber) return httpError(res, 403, 'Tu cuenta está suspendida. Habla con el operador del piloto.');
   if (!req.plumber) return httpError(res, 401, 'Entra con tu teléfono y PIN de 4 dígitos.');
   if (req.params.id !== req.plumber.id) return httpError(res, 403, 'Solo puedes editar tu propio perfil.');
   const plumber = req.plumber;
   if (!plumber) return httpError(res, 404, 'Plomero no encontrado');
+  if (!rejectInvalidImages(req, res)) return;
   const clabe = req.body.clabe != null ? String(req.body.clabe).replace(/\D/g, '') : plumber.clabe;
   if (clabe && clabe.length !== 18) return httpError(res, 400, 'La CLABE debe tener 18 dígitos.');
   const nextPhone = req.body.phone != null ? String(req.body.phone).trim() : plumber.phone;
@@ -1092,7 +1587,7 @@ app.patch('/api/plumber/:id', upload.fields([{ name: 'photo', maxCount: 1 }, { n
     pinHash = hashPin(req.body.pin);
   }
   const photo = req.files?.photo?.[0] ? `/uploads/${req.files.photo[0].filename}` : plumber.photo_url;
-  const ine = req.files?.ine?.[0] ? `/uploads/${req.files.ine[0].filename}` : plumber.ine_url;
+  const ine = req.files?.ine?.[0] ? savePrivateIne(req.files.ine[0]) : plumber.ine_url;
   db.prepare(
     `UPDATE plumbers SET name = ?, phone = ?, clabe = ?, radius_km = ?, zone = ?, lat = ?, lng = ?, bio = ?,
       photo_url = ?, ine_url = ?, pin_hash = ? WHERE id = ?`
@@ -1110,10 +1605,11 @@ app.patch('/api/plumber/:id', upload.fields([{ name: 'photo', maxCount: 1 }, { n
     pinHash,
     plumber.id
   );
-  res.json(publicPlumber(getPlumber(plumber.id), { includePrivate: true }));
+  res.json(privatePlumberView(getPlumber(plumber.id)));
 });
 
-app.post('/api/plumber/register', upload.fields([{ name: 'photo', maxCount: 1 }, { name: 'ine', maxCount: 1 }]), (req, res) => {
+app.post('/api/plumber/register', uploadPlumberDocs.fields([{ name: 'photo', maxCount: 1 }, { name: 'ine', maxCount: 1 }]), (req, res) => {
+  if (!rejectInvalidImages(req, res)) return;
   const clabe = String(req.body.clabe || '').replace(/\D/g, '');
   const name = String(req.body.name || '').trim();
   const phone = String(req.body.phone || '').trim();
@@ -1137,7 +1633,7 @@ app.post('/api/plumber/register', upload.fields([{ name: 'photo', maxCount: 1 },
     name,
     phone,
     req.files?.photo?.[0] ? `/uploads/${req.files.photo[0].filename}` : '/uploads/plumber-carlos.svg',
-    `/uploads/${req.files.ine[0].filename}`,
+    savePrivateIne(req.files.ine[0]),
     clabe,
     lat,
     lng,
@@ -1151,12 +1647,13 @@ app.post('/api/plumber/register', upload.fields([{ name: 'photo', maxCount: 1 },
   const session = createSession({ role: 'plumber', plumberId: id });
   setSessionCookie(res, PLUMBER_COOKIE, session.token);
   res.status(201).json({
-    ...publicPlumber(plumber, { includePrivate: true }),
+    ...privatePlumberView(plumber),
     token: session.token,
   });
 });
 
 app.get('/api/plumber/:id/wallet', (req, res) => {
+  if (req.suspendedPlumber) return httpError(res, 403, 'Tu cuenta está suspendida. Habla con el operador del piloto.');
   if (!req.plumber) return httpError(res, 401, 'Entra con tu teléfono y PIN de 4 dígitos.');
   if (req.params.id !== req.plumber.id) return httpError(res, 403, 'Solo puedes ver tu propia billetera.');
   const plumber = req.plumber;
@@ -1171,7 +1668,7 @@ app.get('/api/plumber/:id/wallet', (req, res) => {
   const ready = payouts.filter((p) => p.status === 'ready').reduce((sum, p) => sum + p.amount_mxn, 0);
   const paid = payouts.filter((p) => p.status === 'paid').reduce((sum, p) => sum + p.amount_mxn, 0);
   res.json({
-    plumber: publicPlumber(plumber, { includePrivate: true }),
+    plumber: privatePlumberView(plumber),
     held_mxn: held,
     ready_mxn: ready,
     paid_mxn: paid,
@@ -1183,7 +1680,7 @@ app.get('/api/plumber/:id/wallet', (req, res) => {
 app.get('/api/admin/overview', (_req, res) => {
   autoReleaseDueJobs();
   const jobs = db.prepare('SELECT * FROM jobs ORDER BY created_at DESC').all().map((job) => serializeJob(job, { role: 'admin' }));
-  const plumbers = db.prepare('SELECT * FROM plumbers ORDER BY verification, name').all().map((p) => publicPlumber(p, { includePrivate: true }));
+  const plumbers = db.prepare('SELECT * FROM plumbers ORDER BY verification, name').all().map((p) => privatePlumberView(p, 'admin'));
   const payouts = db
     .prepare(
       `SELECT p.*, pl.name AS plumber_name, pl.clabe FROM payouts p JOIN plumbers pl ON pl.id = p.plumber_id ORDER BY p.created_at DESC`
@@ -1263,14 +1760,75 @@ app.post('/api/admin/plumbers/:id/verify', (req, res) => {
   const plumber = getPlumber(req.params.id);
   if (!plumber) return httpError(res, 404, 'Plomero no encontrado');
   db.prepare(`UPDATE plumbers SET verification = 'verified' WHERE id = ?`).run(plumber.id);
-  res.json(publicPlumber(getPlumber(plumber.id), { includePrivate: true }));
+  res.json(privatePlumberView(getPlumber(plumber.id), 'admin'));
 });
 
 app.post('/api/admin/plumbers/:id/suspend', (req, res) => {
   const plumber = getPlumber(req.params.id);
   if (!plumber) return httpError(res, 404, 'Plomero no encontrado');
   db.prepare(`UPDATE plumbers SET verification = 'suspended', online = 0 WHERE id = ?`).run(plumber.id);
-  res.json(publicPlumber(getPlumber(plumber.id), { includePrivate: true }));
+  destroySessionsFor({ role: 'plumber', plumberId: plumber.id });
+  res.json(privatePlumberView(getPlumber(plumber.id), 'admin'));
+});
+
+app.post('/api/admin/jobs/:id/cancel', (req, res) => {
+  const job = getJob(req.params.id);
+  if (!job) return httpError(res, 404, 'Servicio no encontrado');
+  try {
+    const cancelled = cancelJobRecord(job, {
+      reason: String(req.body?.reason || '').trim() || 'Cancelado por el operador',
+      actor: 'admin',
+    });
+    res.json(serializeJob(cancelled, { role: 'admin' }));
+  } catch (error) {
+    httpError(res, error.status || 400, error.message);
+  }
+});
+
+app.delete('/api/admin/jobs/:id', (req, res) => {
+  const job = getJob(req.params.id);
+  if (!job) return httpError(res, 404, 'Servicio no encontrado');
+  deleteJobGraph(job.id);
+  res.json({ ok: true, deleted: job.id });
+});
+
+app.delete('/api/admin/leads/:id', (req, res) => {
+  const lead = db.prepare('SELECT * FROM omnichannel_leads WHERE id = ?').get(req.params.id);
+  if (!lead) return httpError(res, 404, 'Lead no encontrado');
+  db.prepare('DELETE FROM omnichannel_leads WHERE id = ?').run(lead.id);
+  if (lead.job_id) {
+    const job = getJob(lead.job_id);
+    if (job && job.status === 'lead') deleteJobGraph(job.id);
+  }
+  res.json({ ok: true, deleted: lead.id });
+});
+
+app.delete('/api/admin/plumbers/:id', (req, res) => {
+  const plumber = getPlumber(req.params.id);
+  if (!plumber) return httpError(res, 404, 'Plomero no encontrado');
+  const active = db.prepare(
+    `SELECT id FROM jobs WHERE plumber_id = ? AND status NOT IN ('released', 'cancelled', 'lead')`
+  ).get(plumber.id);
+  if (active) {
+    return httpError(res, 409, 'Este plomero tiene servicios activos. Cancélalos o espera a que terminen antes de eliminarlo.');
+  }
+  db.exec('BEGIN');
+  try {
+    db.prepare('UPDATE jobs SET plumber_id = NULL WHERE plumber_id = ?').run(plumber.id);
+    db.prepare('DELETE FROM payouts WHERE plumber_id = ?').run(plumber.id);
+    db.prepare('DELETE FROM sessions WHERE plumber_id = ?').run(plumber.id);
+    db.prepare('DELETE FROM plumbers WHERE id = ?').run(plumber.id);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  const filename = storedIneFilename(plumber.ine_url);
+  if (filename && filename !== 'seed-ine.svg') {
+    const privatePath = path.join(PRIVATE_DIR, filename);
+    if (fs.existsSync(privatePath)) fs.unlink(privatePath, () => {});
+  }
+  res.json({ ok: true, deleted: plumber.id });
 });
 
 app.post('/api/admin/jobs/:id/resolve-dispute', (req, res) => {
@@ -1305,9 +1863,13 @@ app.post('/api/admin/payouts/:id/mark-paid', (req, res) => {
   res.json(db.prepare('SELECT * FROM payouts WHERE id = ?').get(payout.id));
 });
 
-app.post('/api/admin/reset-seed', (_req, res) => {
+app.post('/api/admin/reset-seed', (req, res) => {
+  if (String(req.body?.confirm || '') !== 'RESTAURAR') {
+    return httpError(res, 400, 'Para restaurar los datos de prueba escribe RESTAURAR.');
+  }
   seedIfEmpty({ force: true });
   ensureDemoPins();
+  migratePrivateDocuments();
   res.json({ ok: true });
 });
 
@@ -1356,6 +1918,8 @@ function createOmnichannelLead({ channel, name, phone, message, address, lat, ln
 }
 
 app.post('/api/intake/omnichannel', (req, res) => {
+  const signature = assertOmnichannelSignature(req);
+  if (!signature.ok) return httpError(res, 401, signature.error);
   const channel = String(req.body.channel || 'web');
   const created = createOmnichannelLead({
     channel,
@@ -1382,6 +1946,8 @@ app.get('/api/webhooks/whatsapp', (req, res) => {
 });
 
 app.post('/api/webhooks/whatsapp', (req, res) => {
+  const signature = assertWhatsappSignature(req);
+  if (!signature.ok) return httpError(res, 401, signature.error);
   const body = req.body || {};
   let from = body.From || body.from || null;
   let text = body.Body || body.body || body.message || null;
@@ -1457,6 +2023,9 @@ app.use((error, _req, res, _next) => {
       ? 'La foto pesa demasiado. El máximo es 8 MB.'
       : 'No se pudo subir el archivo.';
     return res.status(400).json({ error: message });
+  }
+  if (error?.status === 400 && error.message) {
+    return res.status(400).json({ error: error.message });
   }
   if (error?.type === 'entity.parse.failed' || error instanceof SyntaxError) {
     return res.status(400).json({ error: 'El formato de la solicitud no es válido.' });

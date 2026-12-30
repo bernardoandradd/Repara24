@@ -4,7 +4,16 @@ import { api, mxn, nextDays, STATUS_LABEL, WINDOWS, whatsappShareUrl } from './a
 import MapView from './MapView.jsx';
 import { LoadingState, useToast } from './Toast.jsx';
 
-const STEPS = ['Ubicación', 'Problema', 'Diagnóstico', 'Foto', 'Horario', 'Pago'];
+const STEPS = ['Tus datos', 'Ubicación', 'Problema', 'Diagnóstico', 'Foto', 'Horario', 'Pago'];
+
+function storedToken(jobId) {
+  if (!jobId) return '';
+  return sessionStorage.getItem(`repara24_job_${jobId}`) || '';
+}
+
+function rememberToken(jobId, token) {
+  if (jobId && token) sessionStorage.setItem(`repara24_job_${jobId}`, token);
+}
 
 export default function Cliente({ boot }) {
   const toast = useToast();
@@ -16,7 +25,13 @@ export default function Cliente({ boot }) {
   const [step, setStep] = useState(0);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [session, setSession] = useState(null);
+  const [jobToken, setJobToken] = useState('');
 
+  const [customerName, setCustomerName] = useState('');
+  const [customerPhone, setCustomerPhone] = useState('');
+  const [trackFolio, setTrackFolio] = useState('');
+  const [trackPhone, setTrackPhone] = useState('');
   const [lat, setLat] = useState(boot.map_center.lat);
   const [lng, setLng] = useState(boot.map_center.lng);
   const [address, setAddress] = useState('');
@@ -31,17 +46,36 @@ export default function Cliente({ boot }) {
   const [chatText, setChatText] = useState('');
   const [stars, setStars] = useState(5);
   const [comment, setComment] = useState('');
+  const [cancelReason, setCancelReason] = useState('');
+
+  function authOpts(id = job?.id) {
+    const token = jobToken || storedToken(id) || params.get('token') || '';
+    return token ? { jobToken: token } : {};
+  }
+
+  async function loadSession() {
+    const next = await api('/api/customer/session');
+    setSession(next);
+    if (next.customer?.name) setCustomerName((current) => current || next.customer.name);
+    return next;
+  }
 
   async function loadJobs() {
-    const list = await api(`/api/jobs?role=customer&customer_id=${boot.demo_customer_id}`);
+    const current = session?.authenticated ? session : await loadSession();
+    if (!current?.authenticated) {
+      setJobs([]);
+      setJobsLoading(false);
+      return;
+    }
+    const list = await api('/api/jobs?role=customer');
     setJobs(list);
     setJobsLoading(false);
   }
 
   async function refreshJob(id) {
-    const next = await api(`/api/jobs/${id}?role=customer`);
+    const next = await api(`/api/jobs/${id}?role=customer`, authOpts(id));
     setJob(next);
-    if (next.chat_unlocked) setMessages(await api(`/api/jobs/${id}/messages`));
+    if (next.chat_unlocked) setMessages(await api(`/api/jobs/${id}/messages`, authOpts(id)));
     return next;
   }
 
@@ -55,28 +89,28 @@ export default function Cliente({ boot }) {
     if (next.lat) setLat(next.lat);
     if (next.lng) setLng(next.lng);
     if (!next.problem_text) {
-      setStep(1);
+      setStep(2);
       return;
     }
     if (!next.diagnostic?.answers?.length) {
       const result = next.diagnostic?.questions?.length
         ? { diagnostic: next.diagnostic }
-        : await api(`/api/jobs/${next.id}/diagnose`, { method: 'POST' });
+        : await api(`/api/jobs/${next.id}/diagnose`, { method: 'POST', ...authOpts(next.id) });
       setDiagnostic(result.diagnostic);
-      setStep(2);
+      setStep(3);
       return;
     }
     setDiagnostic(next.diagnostic);
     const hasPhoto = (next.photos || []).some((photo) => photo.kind === 'problem');
     if (!hasPhoto) {
-      setStep(3);
-      return;
-    }
-    if (!next.schedule_date || next.status === 'draft') {
       setStep(4);
       return;
     }
-    setStep(5);
+    if (!next.schedule_date || next.status === 'draft') {
+      setStep(5);
+      return;
+    }
+    setStep(6);
   }
 
   async function openJob(id) {
@@ -90,15 +124,22 @@ export default function Cliente({ boot }) {
   }
 
   useEffect(() => {
-    loadJobs().catch((err) => {
-      setError(err.message);
-      toast.error(err.message);
-      setJobsLoading(false);
-    });
+    loadSession()
+      .then(() => loadJobs())
+      .catch((err) => {
+        setError(err.message);
+        toast.error(err.message);
+        setJobsLoading(false);
+      });
   }, []);
 
   useEffect(() => {
     const id = params.get('job');
+    const token = params.get('token');
+    if (token && id) {
+      rememberToken(id, token);
+      setJobToken(token);
+    }
     if (id) openJob(id).catch((err) => {
       setError(err.message);
       toast.error(err.message);
@@ -137,21 +178,31 @@ export default function Cliente({ boot }) {
     setParams({});
   }
 
+  async function saveContact() {
+    if (customerName.trim().length < 2) throw new Error('Escribe tu nombre.');
+    if (customerPhone.replace(/\D/g, '').slice(-10).length !== 10) throw new Error('Escribe tu teléfono a 10 dígitos.');
+    setStep(1);
+  }
+
   async function saveLocation() {
     const created = await api('/api/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        customer_id: boot.demo_customer_id,
-        customer_name: 'Bernardo',
+        customer_name: customerName,
+        customer_phone: customerPhone,
         lat,
         lng,
         address,
         address_refs: refs,
       }),
     });
+    rememberToken(created.id, created.access_token);
+    setJobToken(created.access_token || '');
     setJob(created);
-    setStep(1);
+    setSession({ authenticated: true, customer: { name: customerName } });
+    setParams({ job: created.id });
+    setStep(2);
   }
 
   async function saveProblem() {
@@ -159,10 +210,11 @@ export default function Cliente({ boot }) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ problem_text: problem }),
+      ...authOpts(job.id),
     });
-    const result = await api(`/api/jobs/${job.id}/diagnose`, { method: 'POST' });
+    const result = await api(`/api/jobs/${job.id}/diagnose`, { method: 'POST', ...authOpts(job.id) });
     setDiagnostic(result.diagnostic);
-    setStep(2);
+    setStep(3);
   }
 
   async function saveAnswers() {
@@ -172,8 +224,9 @@ export default function Cliente({ boot }) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ answers: payload }),
+      ...authOpts(job.id),
     });
-    setStep(3);
+    setStep(4);
   }
 
   async function savePhoto() {
@@ -181,8 +234,8 @@ export default function Cliente({ boot }) {
     const form = new FormData();
     form.append('photo', photoFile);
     form.append('kind', 'problem');
-    await api(`/api/jobs/${job.id}/photos`, { method: 'POST', body: form });
-    setStep(4);
+    await api(`/api/jobs/${job.id}/photos`, { method: 'POST', body: form, ...authOpts(job.id) });
+    setStep(5);
   }
 
   async function saveSchedule() {
@@ -190,24 +243,38 @@ export default function Cliente({ boot }) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ schedule_date: date, schedule_window: windowSlot }),
+      ...authOpts(job.id),
     });
     setJob(result.job);
-    setStep(5);
+    setStep(6);
   }
 
   async function pay() {
     if (boot.stripe_enabled) {
-      const checkout = await api(`/api/jobs/${job.id}/checkout`, { method: 'POST' });
+      const checkout = await api(`/api/jobs/${job.id}/checkout`, { method: 'POST', ...authOpts(job.id) });
       if (checkout.url) {
         window.location.href = checkout.url;
         return;
       }
     }
-    const paid = await api(`/api/jobs/${job.id}/pay-demo`, { method: 'POST' });
+    const paid = await api(`/api/jobs/${job.id}/pay-demo`, { method: 'POST', ...authOpts(job.id) });
     setJob(paid);
     setWizard(false);
     toast.success(`Pago retenido. Folio ${paid.warranty_folio}.`);
     await loadJobs();
+  }
+
+  async function lookupFolio() {
+    const result = await api('/api/customer/lookup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folio: trackFolio, phone: trackPhone }),
+    });
+    setSession({ authenticated: true, customer: result.customer });
+    setJobs(result.jobs || []);
+    setJobsLoading(false);
+    if (result.job?.id) await openJob(result.job.id);
+    toast.success('Listo, ya puedes ver tus servicios.');
   }
 
   const days = useMemo(() => nextDays(), []);
@@ -222,6 +289,16 @@ export default function Cliente({ boot }) {
 
         {step === 0 && (
           <section className="card stack">
+            <h2>¿Cómo te contactamos?</h2>
+            <p className="muted">Usamos tu nombre y teléfono solo para este servicio. Nadie más ve tus datos.</p>
+            <label>Nombre<input value={customerName} onChange={(e) => setCustomerName(e.target.value)} placeholder="Ej. Mariana López" autoComplete="name" /></label>
+            <label>Teléfono a 10 dígitos<input value={customerPhone} onChange={(e) => setCustomerPhone(e.target.value)} placeholder="442 123 4567" inputMode="tel" autoComplete="tel" /></label>
+            <button className="btn block" disabled={busy} onClick={() => run(saveContact)}>{busy ? 'Guardando…' : 'Continuar'}</button>
+          </section>
+        )}
+
+        {step === 1 && (
+          <section className="card stack">
             <h2>¿Dónde es el servicio?</h2>
             <p className="muted">Toca el mapa para dejar el pin. El piloto arranca en Zibatá, Querétaro.</p>
             <MapView marker={[lat, lng]} onPick={(nextLat, nextLng) => { setLat(nextLat); setLng(nextLng); }} />
@@ -231,7 +308,7 @@ export default function Cliente({ boot }) {
           </section>
         )}
 
-        {step === 1 && (
+        {step === 2 && (
           <section className="card stack">
             <h2>¿Qué pasó?</h2>
             <textarea value={problem} onChange={(e) => setProblem(e.target.value)} placeholder="Ej. El WC no baja y el agua ya se está saliendo." />
@@ -239,7 +316,7 @@ export default function Cliente({ boot }) {
           </section>
         )}
 
-        {step === 2 && diagnostic && (
+        {step === 3 && diagnostic && (
           <section className="card stack">
             <h2>{diagnostic.category_label}</h2>
             <p>{diagnostic.summary}</p>
@@ -257,7 +334,7 @@ export default function Cliente({ boot }) {
           </section>
         )}
 
-        {step === 3 && (
+        {step === 4 && (
           <section className="card stack">
             <h2>Foto del problema</h2>
             <p className="muted">Necesitamos al menos una foto. El plomero la ve antes de aceptar.</p>
@@ -270,7 +347,7 @@ export default function Cliente({ boot }) {
           </section>
         )}
 
-        {step === 4 && (
+        {step === 5 && (
           <section className="card stack">
             <h2>¿Cuándo te queda bien?</h2>
             <div className="row">
@@ -287,7 +364,7 @@ export default function Cliente({ boot }) {
           </section>
         )}
 
-        {step === 5 && job && (
+        {step === 6 && job && (
           <section className="card stack">
             <span className="badge">{job.pricing_tier === 'diagnostic' ? 'Nivel 2 · Diagnóstico pagado' : 'Nivel 1 · Precio fijo'}</span>
             <h2>{job.service_name}</h2>
@@ -297,7 +374,7 @@ export default function Cliente({ boot }) {
             <p className="muted">El pago queda retenido en garantía. Se libera al plomero cuando confirmas que el trabajo terminó, o a las 24 horas si no hay disputa.</p>
             {boot.stripe_enabled ? <button className="btn block" disabled={busy} onClick={() => run(pay)}>Pagar con tarjeta</button> : null}
             <button className="btn block" disabled={busy} onClick={() => run(async () => {
-              const paid = await api(`/api/jobs/${job.id}/pay-demo`, { method: 'POST' });
+              const paid = await api(`/api/jobs/${job.id}/pay-demo`, { method: 'POST', ...authOpts(job.id) });
               setJob(paid);
               setWizard(false);
               toast.success(`Pago retenido. Folio ${paid.warranty_folio}.`);
@@ -327,30 +404,45 @@ export default function Cliente({ boot }) {
           comment={comment}
           setComment={setComment}
           busy={busy}
+          cancelReason={cancelReason}
+          setCancelReason={setCancelReason}
           onSend={() => run(async () => {
             await api(`/api/jobs/${job.id}/messages`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ role: 'customer', body: chatText }),
+              ...authOpts(job.id),
             });
             setChatText('');
-            setMessages(await api(`/api/jobs/${job.id}/messages`));
+            setMessages(await api(`/api/jobs/${job.id}/messages`, authOpts(job.id)));
           })}
-          onConfirm={() => run(async () => { setJob(await api(`/api/jobs/${job.id}/confirm`, { method: 'POST' })); await loadJobs(); })}
+          onConfirm={() => run(async () => { setJob(await api(`/api/jobs/${job.id}/confirm`, { method: 'POST', ...authOpts(job.id) })); await loadJobs(); })}
           onDispute={(reason) => run(async () => {
             setJob(await api(`/api/jobs/${job.id}/dispute`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ reason }),
+              ...authOpts(job.id),
             }));
           })}
-          onPayChange={(id) => run(async () => { setJob(await api(`/api/change-orders/${id}/pay-demo`, { method: 'POST' })); })}
-          onRejectChange={(id) => run(async () => { setJob(await api(`/api/change-orders/${id}/reject`, { method: 'POST' })); })}
+          onCancel={() => run(async () => {
+            setJob(await api(`/api/jobs/${job.id}/cancel`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ reason: cancelReason }),
+              ...authOpts(job.id),
+            }));
+            toast.success('Servicio cancelado.');
+            await loadJobs();
+          })}
+          onPayChange={(id) => run(async () => { setJob(await api(`/api/change-orders/${id}/pay-demo`, { method: 'POST', ...authOpts(job.id) })); })}
+          onRejectChange={(id) => run(async () => { setJob(await api(`/api/change-orders/${id}/reject`, { method: 'POST', ...authOpts(job.id) })); })}
           onReview={() => run(async () => {
             setJob(await api(`/api/jobs/${job.id}/reviews`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ role: 'customer', stars, comment }),
+              ...authOpts(job.id),
             }));
           })}
         />
@@ -387,9 +479,19 @@ export default function Cliente({ boot }) {
       {error ? <p className="error">{error}</p> : null}
       <button className="btn block" onClick={startWizard}>Pedir un plomero</button>
       <section className="card" style={{ marginTop: 12 }}>
+        <h2>Seguir mi servicio</h2>
+        <p className="small muted">Si ya pagaste, entra con el folio de garantía y el teléfono que usaste al pedir el plomero.</p>
+        <div className="stack">
+          <label>Folio<input value={trackFolio} onChange={(e) => setTrackFolio(e.target.value.toUpperCase())} placeholder="R24-GAR-XXXX" /></label>
+          <label>Teléfono a 10 dígitos<input value={trackPhone} onChange={(e) => setTrackPhone(e.target.value)} placeholder="442 123 4567" inputMode="tel" /></label>
+          <button className="btn secondary block" disabled={busy} onClick={() => run(lookupFolio)}>{busy ? 'Buscando…' : 'Ver mi servicio'}</button>
+        </div>
+      </section>
+      <section className="card" style={{ marginTop: 12 }}>
         <h2>Mis servicios</h2>
-        <p className="small muted">Estás como Cliente, sin registro. Cambia a Plomero o Admin para seguir el mismo servicio de punta a punta.</p>
+        <p className="small muted">{session?.authenticated ? `Hola${session.customer?.name ? `, ${session.customer.name}` : ''}. Aquí ves solo tus solicitudes.` : 'Cuando pidas un plomero, tus servicios quedan ligados a tu teléfono.'}</p>
         {jobsLoading ? <LoadingState label="Cargando tus servicios…" /> : null}
+        {!jobsLoading && jobs.length === 0 ? <p className="muted">Todavía no hay servicios en este teléfono.</p> : null}
         <div className="stack">
           {jobs.map((item) => (
             <button key={item.id} className="choice" onClick={() => openJob(item.id)}>
@@ -406,10 +508,11 @@ export default function Cliente({ boot }) {
   );
 }
 
-function JobDetail({ job, messages, chatText, setChatText, stars, setStars, comment, setComment, busy, onSend, onConfirm, onDispute, onPayChange, onRejectChange, onReview }) {
+function JobDetail({ job, messages, chatText, setChatText, stars, setStars, comment, setComment, cancelReason, setCancelReason, busy, onSend, onConfirm, onDispute, onCancel, onPayChange, onRejectChange, onReview }) {
   const [dispute, setDispute] = useState('');
   const customerReview = job.reviews?.find((r) => r.from_role === 'customer');
   const pendingChange = job.change_orders?.find((order) => order.status === 'pending');
+  const canCancel = !['completed', 'released', 'cancelled'].includes(job.status);
 
   return (
     <div className="stack" style={{ marginTop: 12 }}>
@@ -423,6 +526,7 @@ function JobDetail({ job, messages, chatText, setChatText, stars, setStars, comm
         {job.schedule_date ? <p className="muted">{job.schedule_date} · {job.schedule_window}</p> : null}
         {job.total_mxn ? <div className="price">{mxn(job.total_mxn)}</div> : null}
         <p className="small">Pago: {{ none: 'Sin pago', held: 'Retenido en garantía', released: 'Liberado', refunded: 'Reembolsado' }[job.payment_status] || job.payment_status}</p>
+        {job.status === 'cancelled' ? <p className="muted">Este servicio se canceló{job.payment_status === 'refunded' ? ' y el pago demo se reembolsó' : ''}.</p> : null}
         <div className="photos">
           {(job.photos || []).map((photo) => <img key={photo.id} src={photo.url} alt="Foto del servicio" />)}
         </div>
@@ -506,6 +610,15 @@ function JobDetail({ job, messages, chatText, setChatText, stars, setStars, comm
           <div className="stars">{[1, 2, 3, 4, 5].map((n) => <button key={n} className={n <= stars ? 'on' : ''} onClick={() => setStars(n)}>★</button>)}</div>
           <input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Comentario opcional" />
           <button className="btn block" disabled={busy} onClick={onReview}>Enviar calificación</button>
+        </section>
+      )}
+
+      {canCancel && (
+        <section className="card stack danger-zone">
+          <h3>Cancelar servicio</h3>
+          <p className="small muted">Puedes cancelar antes de confirmar el trabajo. Si ya pagaste, el modo piloto reembolsa el cobro demo.</p>
+          <textarea value={cancelReason} onChange={(e) => setCancelReason(e.target.value)} placeholder="Motivo opcional" />
+          <button className="btn danger block" disabled={busy} onClick={onCancel}>Cancelar servicio</button>
         </section>
       )}
 
