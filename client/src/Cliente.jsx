@@ -1,10 +1,20 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { api, mxn, nextDays, STATUS_LABEL, WINDOWS, whatsappShareUrl } from './api.js';
-import MapView from './MapView.jsx';
+import {
+  api,
+  jobShareText,
+  mxn,
+  QUERETARO_ZONES,
+  STATUS_LABEL,
+  TRACK_STEPS,
+  trackStepIndex,
+  trackingUrl,
+  whatsappShareUrl,
+} from './api.js';
 import { LoadingState, useToast } from './Toast.jsx';
 
-const STEPS = ['Tus datos', 'Ubicación', 'Problema', 'Diagnóstico', 'Foto', 'Horario', 'Pago'];
+const STEPS = ['Servicio', 'Domicilio', 'Confirmar'];
+const ACTIVE_STATUSES = ['paid_searching', 'accepted', 'en_route', 'on_site', 'awaiting_change_order', 'completed'];
 
 function storedToken(jobId) {
   if (!jobId) return '';
@@ -28,25 +38,31 @@ export default function Cliente({ boot }) {
   const [session, setSession] = useState(null);
   const [jobToken, setJobToken] = useState('');
 
-  const [customerName, setCustomerName] = useState('');
-  const [customerPhone, setCustomerPhone] = useState('');
-  const [trackFolio, setTrackFolio] = useState('');
-  const [trackPhone, setTrackPhone] = useState('');
-  const [lat, setLat] = useState(boot.map_center.lat);
-  const [lng, setLng] = useState(boot.map_center.lng);
+  const [serviceId, setServiceId] = useState(boot.services[0]?.id || '');
+  const [problem, setProblem] = useState('');
+  const [photoFile, setPhotoFile] = useState(null);
+  const [zone, setZone] = useState('Zibatá');
   const [address, setAddress] = useState('');
   const [refs, setRefs] = useState('');
-  const [problem, setProblem] = useState('');
-  const [diagnostic, setDiagnostic] = useState(null);
-  const [answers, setAnswers] = useState({});
-  const [photoFile, setPhotoFile] = useState(null);
-  const [date, setDate] = useState(nextDays()[0].iso);
-  const [windowSlot, setWindowSlot] = useState(WINDOWS[0]);
+  const [customerName, setCustomerName] = useState('');
+  const [customerPhone, setCustomerPhone] = useState('');
+  const [paymentMode, setPaymentMode] = useState('pilot_cash');
+  const [trackFolio, setTrackFolio] = useState(params.get('folio') || '');
+  const [trackPhone, setTrackPhone] = useState('');
+  const [showTrack, setShowTrack] = useState(Boolean(params.get('folio')));
   const [messages, setMessages] = useState([]);
   const [chatText, setChatText] = useState('');
+  const [chatOpen, setChatOpen] = useState(false);
   const [stars, setStars] = useState(5);
   const [comment, setComment] = useState('');
   const [cancelReason, setCancelReason] = useState('');
+  const [showCancel, setShowCancel] = useState(false);
+
+  const selectedService = useMemo(
+    () => boot.services.find((service) => service.id === serviceId) || boot.services[0],
+    [boot.services, serviceId]
+  );
+  const activeJob = jobs.find((item) => ACTIVE_STATUSES.includes(item.status));
 
   function authOpts(id = job?.id) {
     const token = jobToken || storedToken(id) || params.get('token') || '';
@@ -65,62 +81,27 @@ export default function Cliente({ boot }) {
     if (!current?.authenticated) {
       setJobs([]);
       setJobsLoading(false);
-      return;
+      return [];
     }
     const list = await api('/api/jobs?role=customer');
     setJobs(list);
     setJobsLoading(false);
+    return list;
   }
 
   async function refreshJob(id) {
-    const next = await api(`/api/jobs/${id}?role=customer`, authOpts(id));
+    const live = await api(`/api/jobs/${id}/live?role=customer`, authOpts(id));
+    const next = live.job;
     setJob(next);
     if (next.chat_unlocked) setMessages(await api(`/api/jobs/${id}/messages`, authOpts(id)));
     return next;
   }
 
-  async function resumeDraft(next) {
-    setJob(next);
-    setWizard(true);
-    setParams({ job: next.id });
-    setAddress(next.address || '');
-    setRefs(next.address_refs || '');
-    setProblem(next.problem_text || '');
-    if (next.lat) setLat(next.lat);
-    if (next.lng) setLng(next.lng);
-    if (!next.problem_text) {
-      setStep(2);
-      return;
-    }
-    if (!next.diagnostic?.answers?.length) {
-      const result = next.diagnostic?.questions?.length
-        ? { diagnostic: next.diagnostic }
-        : await api(`/api/jobs/${next.id}/diagnose`, { method: 'POST', ...authOpts(next.id) });
-      setDiagnostic(result.diagnostic);
-      setStep(3);
-      return;
-    }
-    setDiagnostic(next.diagnostic);
-    const hasPhoto = (next.photos || []).some((photo) => photo.kind === 'problem');
-    if (!hasPhoto) {
-      setStep(4);
-      return;
-    }
-    if (!next.schedule_date || next.status === 'draft') {
-      setStep(5);
-      return;
-    }
-    setStep(6);
-  }
-
   async function openJob(id) {
     const next = await refreshJob(id);
     setParams({ job: id });
-    if (['draft', 'quoted', 'awaiting_payment'].includes(next.status) && next.payment_status === 'none') {
-      await resumeDraft(next);
-      return;
-    }
     setWizard(false);
+    return next;
   }
 
   useEffect(() => {
@@ -136,14 +117,21 @@ export default function Cliente({ boot }) {
   useEffect(() => {
     const id = params.get('job');
     const token = params.get('token');
+    const folio = params.get('folio');
+    if (folio) {
+      setTrackFolio(folio.toUpperCase());
+      setShowTrack(true);
+    }
     if (token && id) {
       rememberToken(id, token);
       setJobToken(token);
     }
-    if (id) openJob(id).catch((err) => {
-      setError(err.message);
-      toast.error(err.message);
-    });
+    if (id) {
+      openJob(id).catch((err) => {
+        setError(err.message);
+        toast.error(err.message);
+      });
+    }
   }, [params]);
 
   useEffect(() => {
@@ -171,96 +159,60 @@ export default function Cliente({ boot }) {
     setWizard(true);
     setJob(null);
     setStep(0);
-    setDiagnostic(null);
-    setAnswers({});
     setPhotoFile(null);
     setProblem('');
     setParams({});
   }
 
-  async function saveContact() {
-    if (customerName.trim().length < 2) throw new Error('Escribe tu nombre.');
-    if (customerPhone.replace(/\D/g, '').slice(-10).length !== 10) throw new Error('Escribe tu teléfono a 10 dígitos.');
+  function goAddress() {
+    if (!selectedService) throw new Error('Elige un servicio.');
+    if (problem.trim().length < 8) throw new Error('Cuéntanos un poco más del problema.');
+    if (!photoFile) throw new Error('La foto del problema es obligatoria.');
     setStep(1);
   }
 
-  async function saveLocation() {
-    const created = await api('/api/jobs', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        customer_name: customerName,
-        customer_phone: customerPhone,
-        lat,
-        lng,
-        address,
-        address_refs: refs,
-      }),
-    });
-    rememberToken(created.id, created.access_token);
-    setJobToken(created.access_token || '');
-    setJob(created);
-    setSession({ authenticated: true, customer: { name: customerName } });
-    setParams({ job: created.id });
+  function goConfirm() {
+    if (address.trim().length < 5) throw new Error('Escribe la calle, número o colonia.');
+    if (customerName.trim().length < 2) throw new Error('Escribe tu nombre.');
+    if (customerPhone.replace(/\D/g, '').slice(-10).length !== 10) throw new Error('Escribe tu teléfono a 10 dígitos.');
     setStep(2);
   }
 
-  async function saveProblem() {
-    await api(`/api/jobs/${job.id}/problem`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ problem_text: problem }),
-      ...authOpts(job.id),
-    });
-    const result = await api(`/api/jobs/${job.id}/diagnose`, { method: 'POST', ...authOpts(job.id) });
-    setDiagnostic(result.diagnostic);
-    setStep(3);
-  }
-
-  async function saveAnswers() {
-    const payload = diagnostic.questions.map((q) => ({ question: q.text, answer: answers[q.id] }));
-    if (payload.some((item) => !item.answer)) throw new Error('Contesta todas las preguntas.');
-    await api(`/api/jobs/${job.id}/answers`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ answers: payload }),
-      ...authOpts(job.id),
-    });
-    setStep(4);
-  }
-
-  async function savePhoto() {
-    if (!photoFile) throw new Error('La foto del problema es obligatoria.');
+  async function submitBooking() {
+    const zoneInfo = QUERETARO_ZONES.find((item) => item.name === zone) || QUERETARO_ZONES[0];
     const form = new FormData();
+    form.append('service_id', selectedService.id);
+    form.append('problem_text', problem.trim());
     form.append('photo', photoFile);
-    form.append('kind', 'problem');
-    await api(`/api/jobs/${job.id}/photos`, { method: 'POST', body: form, ...authOpts(job.id) });
-    setStep(5);
-  }
-
-  async function saveSchedule() {
-    const result = await api(`/api/jobs/${job.id}/schedule`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ schedule_date: date, schedule_window: windowSlot }),
-      ...authOpts(job.id),
-    });
-    setJob(result.job);
-    setStep(6);
-  }
-
-  async function pay() {
-    if (boot.stripe_enabled) {
-      const checkout = await api(`/api/jobs/${job.id}/checkout`, { method: 'POST', ...authOpts(job.id) });
+    form.append('zone', zone);
+    form.append('address', address.trim());
+    form.append('address_refs', refs.trim());
+    form.append('lat', String(zoneInfo.lat));
+    form.append('lng', String(zoneInfo.lng));
+    form.append('customer_name', customerName.trim());
+    form.append('customer_phone', customerPhone);
+    form.append('payment_mode', paymentMode === 'card' ? (boot.stripe_enabled ? 'stripe' : 'demo') : paymentMode);
+    const created = await api('/api/jobs/book', { method: 'POST', body: form });
+    rememberToken(created.id, created.access_token);
+    setJobToken(created.access_token || '');
+    setSession({ authenticated: true, customer: { name: customerName } });
+    if (created.checkout_required && boot.stripe_enabled) {
+      const checkout = await api(`/api/jobs/${created.id}/checkout`, {
+        method: 'POST',
+        jobToken: created.access_token,
+      });
       if (checkout.url) {
         window.location.href = checkout.url;
         return;
       }
+      const paid = await api(`/api/jobs/${created.id}/pay-demo`, { method: 'POST', jobToken: created.access_token });
+      setJob(paid);
+    } else {
+      setJob(created);
     }
-    const paid = await api(`/api/jobs/${job.id}/pay-demo`, { method: 'POST', ...authOpts(job.id) });
-    setJob(paid);
     setWizard(false);
-    toast.success(`Pago retenido. Folio ${paid.warranty_folio}.`);
+    setParams({ job: created.id });
+    toast.success(`Pedido listo. Folio ${created.warranty_folio}.`);
     await loadJobs();
   }
 
@@ -274,138 +226,124 @@ export default function Cliente({ boot }) {
     setJobs(result.jobs || []);
     setJobsLoading(false);
     if (result.job?.id) await openJob(result.job.id);
-    toast.success('Listo, ya puedes ver tus servicios.');
+    toast.success('Listo, ya puedes seguir tu pedido.');
   }
-
-  const days = useMemo(() => nextDays(), []);
 
   if (wizard) {
     return (
-      <main className="page">
+      <main className="page uber-page">
         <div className="steps">{STEPS.map((label, index) => <span key={label} className={index <= step ? 'on' : ''} />)}</div>
-        <p className="small muted">Paso {step + 1} de {STEPS.length}: {STEPS[step]}</p>
-        {busy ? <LoadingState label="Guardando tu solicitud…" /> : null}
+        <p className="small muted">Paso {step + 1} de 3 · {STEPS[step]}</p>
+        {busy ? <LoadingState label="Enviando tu pedido…" /> : null}
         {error ? <p className="error">{error}</p> : null}
 
         {step === 0 && (
-          <section className="card stack">
-            <h2>¿Cómo te contactamos?</h2>
-            <p className="muted">Usamos tu nombre y teléfono solo para este servicio. Nadie más ve tus datos.</p>
-            <label>Nombre<input value={customerName} onChange={(e) => setCustomerName(e.target.value)} placeholder="Ej. Mariana López" autoComplete="name" /></label>
-            <label>Teléfono a 10 dígitos<input value={customerPhone} onChange={(e) => setCustomerPhone(e.target.value)} placeholder="442 123 4567" inputMode="tel" autoComplete="tel" /></label>
-            <button className="btn block" disabled={busy} onClick={() => run(saveContact)}>{busy ? 'Guardando…' : 'Continuar'}</button>
+          <section className="stack">
+            <h1 className="display">¿Qué necesitas?</h1>
+            <p className="muted">Elige el servicio. El precio es cerrado en pesos y el tiempo es estimado.</p>
+            <div className="service-grid">
+              {boot.services.map((service) => (
+                <button
+                  key={service.id}
+                  className={`service-card ${serviceId === service.id ? 'active' : ''}`}
+                  onClick={() => setServiceId(service.id)}
+                >
+                  <strong>{service.name}</strong>
+                  <span className="price-sm">{mxn(service.price_mxn)}</span>
+                  <span className="small muted">{service.eta_label || '45–90 min'}</span>
+                </button>
+              ))}
+            </div>
+            <label>Cuéntanos el problema
+              <textarea value={problem} onChange={(e) => setProblem(e.target.value)} placeholder="Ej. El WC no baja y el agua ya se está saliendo." />
+            </label>
+            <label className="btn ghost block file-pick">
+              {photoFile ? photoFile.name : 'Tomar o elegir foto'}
+              <input type="file" accept="image/*" capture="environment" onChange={(e) => setPhotoFile(e.target.files?.[0] || null)} />
+            </label>
+            <button className="btn block xl" disabled={busy} onClick={() => run(async () => goAddress())}>Continuar</button>
+            <button className="btn ghost block" onClick={() => setWizard(false)}>Cancelar</button>
           </section>
         )}
 
         {step === 1 && (
           <section className="card stack">
-            <h2>¿Dónde es el servicio?</h2>
-            <p className="muted">Toca el mapa para dejar el pin. El piloto arranca en Zibatá, Querétaro.</p>
-            <MapView marker={[lat, lng]} onPick={(nextLat, nextLng) => { setLat(nextLat); setLng(nextLng); }} />
-            <label>Calle y número<input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="Ej. Circuito Universidades 120" /></label>
-            <label>Referencias<input value={refs} onChange={(e) => setRefs(e.target.value)} placeholder="Portón, torre, color de casa" /></label>
-            <button className="btn block" disabled={busy} onClick={() => run(saveLocation)}>{busy ? 'Guardando…' : 'Continuar'}</button>
-          </section>
-        )}
-
-        {step === 2 && (
-          <section className="card stack">
-            <h2>¿Qué pasó?</h2>
-            <textarea value={problem} onChange={(e) => setProblem(e.target.value)} placeholder="Ej. El WC no baja y el agua ya se está saliendo." />
-            <button className="btn block" disabled={busy} onClick={() => run(saveProblem)}>{busy ? 'Diagnosticando…' : 'Pedir diagnóstico'}</button>
-          </section>
-        )}
-
-        {step === 3 && diagnostic && (
-          <section className="card stack">
-            <h2>{diagnostic.category_label}</h2>
-            <p>{diagnostic.summary}</p>
-            <p className="small muted">{diagnostic.source === 'motor_local' ? 'Diagnóstico con el motor local de plomería.' : 'Diagnóstico con IA.'}</p>
-            {diagnostic.questions.map((q) => (
-              <div key={q.id} className="stack">
-                <strong>{q.text}</strong>
-                {(q.options || []).map((option) => (
-                  <button key={option} className={`choice ${answers[q.id] === option ? 'active' : ''}`} onClick={() => setAnswers((prev) => ({ ...prev, [q.id]: option }))}>{option}</button>
-                ))}
-                {!q.options ? <input value={answers[q.id] || ''} onChange={(e) => setAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))} /> : null}
-              </div>
-            ))}
-            <button className="btn block" disabled={busy} onClick={() => run(saveAnswers)}>Continuar</button>
-          </section>
-        )}
-
-        {step === 4 && (
-          <section className="card stack">
-            <h2>Foto del problema</h2>
-            <p className="muted">Necesitamos al menos una foto. El plomero la ve antes de aceptar.</p>
-            <label className="btn ghost block file-pick">
-              Tomar o elegir foto
-              <input type="file" accept="image/*" capture="environment" onChange={(e) => setPhotoFile(e.target.files?.[0] || null)} />
+            <h2>¿A dónde vamos?</h2>
+            <p className="muted">Elige tu colonia en Querétaro y escribe la dirección.</p>
+            <div className="zone-row">
+              {QUERETARO_ZONES.map((item) => (
+                <button key={item.name} className={`choice compact ${zone === item.name ? 'active' : ''}`} onClick={() => setZone(item.name)}>{item.name}</button>
+              ))}
+            </div>
+            <label>Calle, número y colonia
+              <input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="Ej. Circuito Universidades 120, Zibatá" />
             </label>
-            {photoFile ? <p className="ok">{photoFile.name}</p> : <p className="small muted">Todavía no hay foto.</p>}
-            <button className="btn block" disabled={busy} onClick={() => run(savePhoto)}>Subir foto</button>
+            <label>Referencias
+              <input value={refs} onChange={(e) => setRefs(e.target.value)} placeholder="Portón, torre, color de casa" />
+            </label>
+            <label>Nombre
+              <input value={customerName} onChange={(e) => setCustomerName(e.target.value)} placeholder="Ej. Mariana López" autoComplete="name" />
+            </label>
+            <label>Teléfono a 10 dígitos
+              <input value={customerPhone} onChange={(e) => setCustomerPhone(e.target.value)} placeholder="442 123 4567" inputMode="tel" autoComplete="tel" />
+            </label>
+            <button className="btn block xl" disabled={busy} onClick={() => run(async () => goConfirm())}>Ver precio y pagar</button>
+            <button className="btn ghost block" onClick={() => setStep(0)}>Atrás</button>
           </section>
         )}
 
-        {step === 5 && (
+        {step === 2 && selectedService && (
           <section className="card stack">
-            <h2>¿Cuándo te queda bien?</h2>
-            <div className="row">
-              {days.map((day) => (
-                <button key={day.iso} className={`choice ${date === day.iso ? 'active' : ''}`} onClick={() => setDate(day.iso)}>{day.label}</button>
-              ))}
-            </div>
+            <p className="eyebrow">Precio cerrado</p>
+            <h2>{selectedService.name}</h2>
+            <div className="price">{mxn(selectedService.price_mxn)}</div>
+            <p className="muted">{selectedService.eta_label} · {zone} · {address}</p>
+            <p className="small">{problem}</p>
             <div className="stack">
-              {WINDOWS.map((slot) => (
-                <button key={slot} className={`choice ${windowSlot === slot ? 'active' : ''}`} onClick={() => setWindowSlot(slot)}>{slot}</button>
-              ))}
+              <button className={`choice ${paymentMode === 'card' ? 'active' : ''}`} onClick={() => setPaymentMode('card')}>
+                <strong>{boot.stripe_enabled ? 'Tarjeta' : 'Tarjeta / Demo'}</strong>
+                <div className="small muted">{boot.stripe_enabled ? 'Pagas ahora y el cobro queda protegido.' : 'Modo piloto: el pago demo se retiene en garantía.'}</div>
+              </button>
+              <button className={`choice ${paymentMode === 'pilot_transfer' ? 'active' : ''}`} onClick={() => setPaymentMode('pilot_transfer')}>
+                <strong>Transferencia al finalizar</strong>
+                <div className="small muted">Pedido real del piloto. El operador confirma el SPEI.</div>
+              </button>
+              <button className={`choice ${paymentMode === 'pilot_cash' ? 'active' : ''}`} onClick={() => setPaymentMode('pilot_cash')}>
+                <strong>Efectivo al finalizar</strong>
+                <div className="small muted">Pagas cuando el trabajo quede listo en tu domicilio.</div>
+              </button>
             </div>
-            <button className="btn block" disabled={busy} onClick={() => run(saveSchedule)}>Ver cotización</button>
+            <button className="btn block xl" disabled={busy} onClick={() => run(submitBooking)}>
+              {busy ? 'Buscando plomero…' : 'Pedir plomero ahora'}
+            </button>
+            <button className="btn ghost block" onClick={() => setStep(1)}>Atrás</button>
           </section>
         )}
-
-        {step === 6 && job && (
-          <section className="card stack">
-            <span className="badge">{job.pricing_tier === 'diagnostic' ? 'Nivel 2 · Diagnóstico pagado' : 'Nivel 1 · Precio fijo'}</span>
-            <h2>{job.service_name}</h2>
-            <div className="price">{mxn(job.total_mxn)}</div>
-            <p>{job.diagnostic?.quote_reason}</p>
-            {job.pricing_tier === 'diagnostic' ? <p className="muted">Si apruebas la reparación, los $350 de la visita se abonan al trabajo.</p> : null}
-            <p className="muted">El pago queda retenido en garantía. Se libera al plomero cuando confirmas que el trabajo terminó, o a las 24 horas si no hay disputa.</p>
-            {boot.stripe_enabled ? <button className="btn block" disabled={busy} onClick={() => run(pay)}>Pagar con tarjeta</button> : null}
-            <button className="btn block" disabled={busy} onClick={() => run(async () => {
-              const paid = await api(`/api/jobs/${job.id}/pay-demo`, { method: 'POST', ...authOpts(job.id) });
-              setJob(paid);
-              setWizard(false);
-              toast.success(`Pago retenido. Folio ${paid.warranty_folio}.`);
-              await loadJobs();
-            })}>{busy ? 'Procesando pago…' : 'Pagar ahora (Modo Piloto / Demo)'}</button>
-          </section>
-        )}
-
-        <button className="btn ghost block" onClick={() => setWizard(false)}>Salir</button>
       </main>
     );
   }
 
   if (job) {
     return (
-      <main className="page">
+      <main className="page uber-page">
         <button className="btn ghost" onClick={() => { setJob(null); setParams({}); loadJobs(); }}>Volver</button>
-        {busy ? <LoadingState label="Actualizando tu servicio…" /> : null}
         {error ? <p className="error">{error}</p> : null}
-        <JobDetail
+        <LiveTrack
           job={job}
           messages={messages}
           chatText={chatText}
           setChatText={setChatText}
+          chatOpen={chatOpen}
+          setChatOpen={setChatOpen}
           stars={stars}
           setStars={setStars}
           comment={comment}
           setComment={setComment}
-          busy={busy}
           cancelReason={cancelReason}
           setCancelReason={setCancelReason}
+          showCancel={showCancel}
+          setShowCancel={setShowCancel}
+          busy={busy}
           onSend={() => run(async () => {
             await api(`/api/jobs/${job.id}/messages`, {
               method: 'POST',
@@ -432,7 +370,7 @@ export default function Cliente({ boot }) {
               body: JSON.stringify({ reason: cancelReason }),
               ...authOpts(job.id),
             }));
-            toast.success('Servicio cancelado.');
+            toast.success('Pedido cancelado.');
             await loadJobs();
           })}
           onPayChange={(id) => run(async () => { setJob(await api(`/api/change-orders/${id}/pay-demo`, { method: 'POST', ...authOpts(job.id) })); })}
@@ -451,55 +389,64 @@ export default function Cliente({ boot }) {
   }
 
   return (
-    <main className="page">
-      <section className="hero">
-        <img src="/logo-repara24.jpg" alt="Repara24, plomería de confianza" />
-        <div className="hero-copy">
-          <p className="eyebrow">Piloto en Querétaro</p>
-          <h1>Plomería de confianza, a domicilio</h1>
-          <p>Cuéntanos qué pasó, te damos precio cerrado en pesos y un plomero verificado llega con el pago protegido.</p>
-          <button className="btn" onClick={startWizard}>Pedir un plomero</button>
-        </div>
+    <main className="page uber-page">
+      {activeJob ? (
+        <button className="active-banner" onClick={() => openJob(activeJob.id)}>
+          <span>Tu pedido activo</span>
+          <strong>{STATUS_LABEL[activeJob.status] || activeJob.status}</strong>
+        </button>
+      ) : null}
+
+      <section className="uber-hero">
+        <p className="eyebrow">Querétaro · ahora</p>
+        <h1>Pide un plomero como pides un viaje</h1>
+        <p>Precio cerrado, plomero verificado y seguimiento en vivo hasta tu puerta.</p>
+        <button className="btn block xl" onClick={startWizard}>Pedir plomero</button>
       </section>
-      <div className="stamps">
-        <div className="stamp"><div><strong>Garantía 30 días</strong><span>Folio digital</span></div></div>
-        <div className="stamp"><div><strong>Precio cerrado</strong><span>En pesos</span></div></div>
-        <div className="stamp"><div><strong>Pago protegido</strong><span>En garantía</span></div></div>
-        <div className="stamp"><div><strong>Plomeros verificados</strong><span>En Querétaro</span></div></div>
+
+      <div className="quick-row">
+        <button className="choice" onClick={() => setShowTrack((value) => !value)}>Seguir mi pedido</button>
+        <button className="choice" onClick={startWizard}>Nuevo servicio</button>
       </div>
-      <div className="steps-story">
-        <article className="step-card"><b>01</b><h3>Cuéntanos</h3><p>Ubicación, el problema, unas preguntas y una foto.</p></article>
-        <article className="step-card"><b>02</b><h3>Precio cerrado</h3><p>Catálogo fijo o visita de diagnóstico de $350 MXN.</p></article>
-        <article className="step-card"><b>03</b><h3>Plomero en camino</h3><p>Acepta, te escribe por el chat y el pago se libera al final.</p></article>
-      </div>
-      <section className="promise">
-        <h2>La promesa Repara24</h2>
-        <p>Llegamos con oficio, te hablamos claro y no soltamos el pago hasta que confirmes que el trabajo quedó bien.</p>
-      </section>
-      {error ? <p className="error">{error}</p> : null}
-      <button className="btn block" onClick={startWizard}>Pedir un plomero</button>
-      <section className="card" style={{ marginTop: 12 }}>
-        <h2>Seguir mi servicio</h2>
-        <p className="small muted">Si ya pagaste, entra con el folio de garantía y el teléfono que usaste al pedir el plomero.</p>
-        <div className="stack">
+
+      {showTrack ? (
+        <section className="card stack">
+          <h2>Seguir mi pedido</h2>
+          <p className="small muted">Entra con el folio y el teléfono de 10 dígitos. Puedes abrirlo en otro celular sin cerrar la primera sesión.</p>
           <label>Folio<input value={trackFolio} onChange={(e) => setTrackFolio(e.target.value.toUpperCase())} placeholder="R24-GAR-XXXX" /></label>
           <label>Teléfono a 10 dígitos<input value={trackPhone} onChange={(e) => setTrackPhone(e.target.value)} placeholder="442 123 4567" inputMode="tel" /></label>
-          <button className="btn secondary block" disabled={busy} onClick={() => run(lookupFolio)}>{busy ? 'Buscando…' : 'Ver mi servicio'}</button>
+          <button className="btn secondary block" disabled={busy} onClick={() => run(lookupFolio)}>{busy ? 'Buscando…' : 'Ver mi pedido'}</button>
+        </section>
+      ) : null}
+
+      {error ? <p className="error">{error}</p> : null}
+
+      <section className="card">
+        <h2>Servicios con precio cerrado</h2>
+        <div className="service-grid compact">
+          {boot.services.slice(0, 6).map((service) => (
+            <button key={service.id} className="service-card" onClick={() => { setServiceId(service.id); startWizard(); }}>
+              <strong>{service.name}</strong>
+              <span className="price-sm">{mxn(service.price_mxn)}</span>
+              <span className="small muted">{service.eta_label}</span>
+            </button>
+          ))}
         </div>
       </section>
+
       <section className="card" style={{ marginTop: 12 }}>
-        <h2>Mis servicios</h2>
-        <p className="small muted">{session?.authenticated ? `Hola${session.customer?.name ? `, ${session.customer.name}` : ''}. Aquí ves solo tus solicitudes.` : 'Cuando pidas un plomero, tus servicios quedan ligados a tu teléfono.'}</p>
-        {jobsLoading ? <LoadingState label="Cargando tus servicios…" /> : null}
-        {!jobsLoading && jobs.length === 0 ? <p className="muted">Todavía no hay servicios en este teléfono.</p> : null}
+        <h2>Mis pedidos</h2>
+        <p className="small muted">{session?.authenticated ? `Hola${session.customer?.name ? `, ${session.customer.name}` : ''}. Aquí ves solo tus pedidos.` : 'Cuando pidas un plomero, tus pedidos quedan ligados a tu teléfono.'}</p>
+        {jobsLoading ? <LoadingState label="Cargando tus pedidos…" /> : null}
+        {!jobsLoading && jobs.length === 0 ? <p className="muted">Todavía no hay pedidos en este teléfono.</p> : null}
         <div className="stack">
           {jobs.map((item) => (
             <button key={item.id} className="choice" onClick={() => openJob(item.id)}>
               <div className="spread">
-                <strong>{item.service_name || item.problem_text || 'Solicitud en curso'}</strong>
+                <strong>{item.service_name || item.problem_text || 'Pedido en curso'}</strong>
                 <span className="badge navy">{STATUS_LABEL[item.status] || item.status}</span>
               </div>
-              <div className="small muted">{item.zone} · {item.total_mxn ? mxn(item.total_mxn) : 'Sin cotizar'}</div>
+              <div className="small muted">{item.warranty_folio || 'Sin folio'} · {item.zone} · {item.total_mxn ? mxn(item.total_mxn) : 'Por cotizar'}</div>
             </button>
           ))}
         </div>
@@ -508,78 +455,82 @@ export default function Cliente({ boot }) {
   );
 }
 
-function JobDetail({ job, messages, chatText, setChatText, stars, setStars, comment, setComment, cancelReason, setCancelReason, busy, onSend, onConfirm, onDispute, onCancel, onPayChange, onRejectChange, onReview }) {
+function LiveTrack({
+  job, messages, chatText, setChatText, chatOpen, setChatOpen, stars, setStars, comment, setComment,
+  cancelReason, setCancelReason, showCancel, setShowCancel, busy, onSend, onConfirm, onDispute, onCancel,
+  onPayChange, onRejectChange, onReview,
+}) {
   const [dispute, setDispute] = useState('');
   const customerReview = job.reviews?.find((r) => r.from_role === 'customer');
   const pendingChange = job.change_orders?.find((order) => order.status === 'pending');
   const canCancel = !['completed', 'released', 'cancelled'].includes(job.status);
+  const stepIndex = trackStepIndex(job.status);
+  const shareHref = job.warranty_folio ? whatsappShareUrl(jobShareText(job)) : null;
 
   return (
-    <div className="stack" style={{ marginTop: 12 }}>
-      <section className="card">
-        <div className="spread">
-          <h2>{job.service_name || 'Tu servicio'}</h2>
-          <span className="badge">{STATUS_LABEL[job.status] || job.status}</span>
-        </div>
-        <p>{job.problem_text}</p>
-        <p className="muted">{job.address} · {job.zone}</p>
-        {job.schedule_date ? <p className="muted">{job.schedule_date} · {job.schedule_window}</p> : null}
-        {job.total_mxn ? <div className="price">{mxn(job.total_mxn)}</div> : null}
-        <p className="small">Pago: {{ none: 'Sin pago', held: 'Retenido en garantía', released: 'Liberado', refunded: 'Reembolsado' }[job.payment_status] || job.payment_status}</p>
-        {job.status === 'cancelled' ? <p className="muted">Este servicio se canceló{job.payment_status === 'refunded' ? ' y el pago demo se reembolsó' : ''}.</p> : null}
-        <div className="photos">
-          {(job.photos || []).map((photo) => <img key={photo.id} src={photo.url} alt="Foto del servicio" />)}
-        </div>
+    <div className="stack live-track" style={{ marginTop: 12 }}>
+      <section className="live-hero">
+        <p className="eyebrow">Seguimiento en vivo</p>
+        <h1>{STATUS_LABEL[job.status] || job.status}</h1>
+        <p>{job.service_name || 'Tu servicio'} · {job.zone}</p>
+        {job.warranty_folio ? <div className="folio-chip">{job.warranty_folio}</div> : null}
+        {job.status === 'lead' ? <p>Recibimos tu solicitud. El operador la está convirtiendo en pedido.</p> : null}
       </section>
 
-      {job.warranty_folio && (
-        <section className="warranty">
-          <img src="/logo-repara24.jpg" alt="Repara24" />
-          <div className="small">Garantía digital de 30 días · ligada al pago en la app</div>
-          <div className="folio">{job.warranty_folio}</div>
-          <p>PLOMERÍA DE CONFIANZA</p>
-          <p className="small">{job.warranty_until ? `Vigente hasta ${new Date(job.warranty_until).toLocaleDateString('es-MX')}` : 'Se activa al confirmar el trabajo y cubre 30 días.'}</p>
-          <a
-            className="btn block whatsapp-share"
-            href={whatsappShareUrl(`Repara24 · Folio ${job.warranty_folio}\n${job.service_name || 'Servicio de plomería'} en ${job.zone || 'Querétaro'}\nGuarda este folio para tu garantía de 30 días.`)}
-            target="_blank"
-            rel="noreferrer"
-          >
-            Compartir folio por WhatsApp
-          </a>
-        </section>
-      )}
+      {['paid_searching', 'accepted', 'en_route', 'on_site', 'awaiting_change_order', 'completed', 'released'].includes(job.status) ? (
+        <ol className="stepper">
+          {TRACK_STEPS.map((item, index) => (
+            <li key={item.id} className={index <= stepIndex ? 'on' : ''}>
+              <i />
+              <span>{item.label}</span>
+            </li>
+          ))}
+        </ol>
+      ) : null}
 
-      {job.status === 'paid_searching' && (
-        <section className="card">
-          <h3>Buscando plomero cerca de ti</h3>
-          <p className="muted">En cuanto un plomero verificado acepte, verás su ficha y el chat.</p>
+      {job.status === 'paid_searching' ? (
+        <section className="card pulse-card">
+          <div className="pulse-dot" />
+          <div>
+            <h3>Buscando plomero cercano</h3>
+            <p className="muted">Esta pantalla se actualiza sola. En cuanto alguien acepte, verás su ficha.</p>
+          </div>
         </section>
-      )}
+      ) : null}
 
-      {job.plumber && (
-        <section className="card plumber-card">
+      {job.plumber ? (
+        <section className="card plumber-card uber-plumber">
           <img src={job.plumber.photo_url} alt={job.plumber.name} />
           <div>
             <strong>{job.plumber.name}</strong>
-            <div className="small muted">{job.plumber.rating_avg.toFixed(1)} ★ · {job.plumber.jobs_completed} trabajos · ETA {job.eta_minutes || job.plumber.eta_minutes || '—'} min</div>
+            <div className="small muted">{Number(job.plumber.rating_avg || 5).toFixed(1)} ★ · {job.plumber.jobs_completed} trabajos</div>
             <div className="small">{job.plumber.verification === 'verified' ? 'Plomero verificado' : job.plumber.verification}</div>
+            <div className="small muted">{job.status === 'en_route' ? `Llega en ${job.eta_minutes || job.plumber.eta_minutes || '—'} min` : STATUS_LABEL[job.status]}</div>
           </div>
         </section>
-      )}
+      ) : null}
 
-      {pendingChange && (
-        <section className="card stack">
-          <h3>Orden de adicional</h3>
+      <div className="action-row">
+        {job.chat_unlocked ? <button className="btn secondary" onClick={() => setChatOpen((value) => !value)}>Chat</button> : null}
+        {shareHref ? (
+          <a className="btn whatsapp-share" href={shareHref} target="_blank" rel="noreferrer">Compartir folio por WhatsApp</a>
+        ) : null}
+        {canCancel ? <button className="btn ghost" onClick={() => setShowCancel((value) => !value)}>Cancelar</button> : null}
+      </div>
+      {job.warranty_folio ? <p className="small muted track-url">Enlace de seguimiento: {trackingUrl(job.warranty_folio)}</p> : null}
+
+      {pendingChange ? (
+        <section className="card stack alert-card">
+          <h3>Hay un adicional por aprobar</h3>
           {pendingChange.items.map((item) => <div key={item.concept} className="spread"><span>{item.concept}</span><strong>{mxn(item.amount_mxn)}</strong></div>)}
           <div className="price">{mxn(pendingChange.total_mxn)}</div>
           {pendingChange.photo_url ? <img src={pendingChange.photo_url} alt="Foto del adicional" /> : null}
-          <button className="btn block" disabled={busy} onClick={() => onPayChange(pendingChange.id)}>Aprobar y pagar adicional</button>
+          <button className="btn block xl" disabled={busy} onClick={() => onPayChange(pendingChange.id)}>Aprobar y pagar adicional</button>
           <button className="btn ghost block" disabled={busy} onClick={() => onRejectChange(pendingChange.id)}>Rechazar adicional</button>
         </section>
-      )}
+      ) : null}
 
-      {job.chat_unlocked && (
+      {chatOpen && job.chat_unlocked ? (
         <section className="card stack">
           <h3>Chat protegido</h3>
           <p className="small muted">No compartimos teléfonos. Si alguien pide un número, el mensaje se oculta.</p>
@@ -593,35 +544,63 @@ function JobDetail({ job, messages, chatText, setChatText, stars, setStars, comm
             <button className="btn" disabled={busy} onClick={onSend}>Enviar</button>
           </div>
         </section>
-      )}
+      ) : null}
 
-      {job.status === 'completed' && job.dispute_status !== 'open' && (
-        <section className="card stack">
-          <h3>¿Quedó bien el trabajo?</h3>
-          <button className="btn block" disabled={busy} onClick={onConfirm}>Confirmar trabajo terminado</button>
+      {job.status === 'completed' && job.dispute_status !== 'open' ? (
+        <section className="card stack alert-card">
+          <h3>La foto de cierre ya está lista</h3>
+          <p>Revisa el trabajo y confírmalo para cerrar el pedido.</p>
+          <div className="photos">
+            {(job.photos || []).filter((photo) => photo.kind === 'completion').map((photo) => <img key={photo.id} src={photo.url} alt="Foto de cierre" />)}
+          </div>
+          <button className="btn block xl" disabled={busy} onClick={onConfirm}>Confirmar trabajo terminado</button>
           <textarea value={dispute} onChange={(e) => setDispute(e.target.value)} placeholder="Si algo salió mal, cuéntanos" />
           <button className="btn ghost block" disabled={busy} onClick={() => onDispute(dispute)}>Abrir disputa</button>
         </section>
-      )}
+      ) : null}
 
-      {['completed', 'released'].includes(job.status) && !customerReview && (
+      {['completed', 'released'].includes(job.status) && !customerReview ? (
         <section className="card stack">
           <h3>Califica al plomero</h3>
           <div className="stars">{[1, 2, 3, 4, 5].map((n) => <button key={n} className={n <= stars ? 'on' : ''} onClick={() => setStars(n)}>★</button>)}</div>
           <input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Comentario opcional" />
           <button className="btn block" disabled={busy} onClick={onReview}>Enviar calificación</button>
         </section>
-      )}
+      ) : null}
 
-      {canCancel && (
-        <section className="card stack danger-zone">
-          <h3>Cancelar servicio</h3>
-          <p className="small muted">Puedes cancelar antes de confirmar el trabajo. Si ya pagaste, el modo piloto reembolsa el cobro demo.</p>
-          <textarea value={cancelReason} onChange={(e) => setCancelReason(e.target.value)} placeholder="Motivo opcional" />
-          <button className="btn danger block" disabled={busy} onClick={onCancel}>Cancelar servicio</button>
+      {job.warranty_folio && ['released', 'completed'].includes(job.status) ? (
+        <section className="warranty">
+          <img src="/logo-repara24.jpg" alt="Repara24" />
+          <div className="small">Garantía digital de 30 días</div>
+          <div className="folio">{job.warranty_folio}</div>
+          <p>PLOMERÍA DE CONFIANZA</p>
+          <p className="small">{job.warranty_until ? `Vigente hasta ${new Date(job.warranty_until).toLocaleDateString('es-MX')}` : 'Se activa al confirmar el trabajo y cubre 30 días.'}</p>
         </section>
-      )}
+      ) : null}
 
+      <section className="card">
+        <div className="spread">
+          <h2>{job.service_name || 'Tu servicio'}</h2>
+          <span className="badge">{STATUS_LABEL[job.status] || job.status}</span>
+        </div>
+        <p>{job.problem_text}</p>
+        <p className="muted">{job.address} · {job.zone}</p>
+        {job.total_mxn ? <div className="price">{mxn(job.total_mxn)}</div> : null}
+        <p className="small">Pago: {job.payment_label || job.payment_status}</p>
+        {job.status === 'cancelled' ? <p className="muted">Este pedido se canceló.</p> : null}
+        <div className="photos">
+          {(job.photos || []).map((photo) => <img key={photo.id} src={photo.url} alt="Foto del servicio" />)}
+        </div>
+      </section>
+
+      {showCancel && canCancel ? (
+        <section className="card stack danger-zone">
+          <h3>Cancelar pedido</h3>
+          <p className="small muted">Puedes cancelar antes de confirmar el trabajo.</p>
+          <textarea value={cancelReason} onChange={(e) => setCancelReason(e.target.value)} placeholder="Motivo opcional" />
+          <button className="btn danger block" disabled={busy} onClick={onCancel}>Cancelar pedido</button>
+        </section>
+      ) : null}
     </div>
   );
 }

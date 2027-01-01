@@ -26,11 +26,34 @@ function normalize(text) {
     .replace(/\p{Diacritic}/gu, '');
 }
 
+const SERVICE_ETA = {
+  svc_diagnostico: '60–90 min',
+  svc_lavabo: '45–75 min',
+  svc_wc: '45–75 min',
+  svc_sapito: '30–50 min',
+  svc_fuga: '40–70 min',
+  svc_angular: '30–50 min',
+  svc_mezcladora: '45–70 min',
+  svc_regadera: '40–65 min',
+  svc_tinaco: '90–120 min',
+  svc_bomba: '60–90 min',
+  svc_instalacion: '90–150 min',
+  svc_boiler: '90–150 min',
+};
+
 export function listServices({ activeOnly = true } = {}) {
   const sql = activeOnly
     ? 'SELECT * FROM services WHERE active = 1 ORDER BY sort_order, name'
     : 'SELECT * FROM services ORDER BY sort_order, name';
-  return db.prepare(sql).all();
+  return db.prepare(sql).all().map((service) => ({
+    ...service,
+    eta_label: SERVICE_ETA[service.id] || '45–90 min',
+  }));
+}
+
+export function getActiveService(id) {
+  if (!id) return null;
+  return listServices({ activeOnly: true }).find((service) => service.id === id) || null;
 }
 
 function scoreServices(blob, services) {

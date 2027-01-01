@@ -60,3 +60,52 @@ export function nextDays(count = 6) {
 export function whatsappShareUrl(text) {
   return `https://wa.me/?text=${encodeURIComponent(text)}`;
 }
+
+export function trackingUrl(folio) {
+  if (!folio) return window.location.origin;
+  return `${window.location.origin}/?folio=${encodeURIComponent(folio)}`;
+}
+
+export function jobShareText(job) {
+  const folio = job?.warranty_folio || '';
+  const url = trackingUrl(folio);
+  const service = job?.service_name || 'Servicio de plomería';
+  const zone = job?.zone || 'Querétaro';
+  return `Repara24 · Folio ${folio}\n${service} en ${zone}\nSigue tu pedido aquí: ${url}`;
+}
+
+export function mapsUrl(job) {
+  const query = [job?.address, job?.zone, 'Querétaro, México'].filter(Boolean).join(', ');
+  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
+}
+
+export const PAYMENT_LABEL = {
+  demo: 'Pagado / Demo',
+  stripe: 'Tarjeta',
+  pilot_cash: 'Efectivo al finalizar',
+  pilot_transfer: 'Transferencia piloto',
+};
+
+export const TRACK_STEPS = [
+  { id: 'paid_searching', label: 'Buscando plomero cercano' },
+  { id: 'accepted', label: 'Plomero asignado' },
+  { id: 'en_route', label: 'En camino' },
+  { id: 'on_site', label: 'Trabajando' },
+  { id: 'completed', label: 'Listo para confirmar' },
+];
+
+export function trackStepIndex(status) {
+  if (status === 'awaiting_change_order') return 3;
+  if (status === 'released') return 4;
+  const index = TRACK_STEPS.findIndex((step) => step.id === status);
+  return index === -1 ? 0 : index;
+}
+
+export const QUERETARO_ZONES = [
+  { name: 'Zibatá', lat: 20.6695, lng: -100.3408 },
+  { name: 'El Refugio', lat: 20.6548, lng: -100.3612 },
+  { name: 'Juriquilla', lat: 20.7015, lng: -100.4468 },
+  { name: 'Zakia', lat: 20.6862, lng: -100.3275 },
+  { name: 'Jurica', lat: 20.6768, lng: -100.4472 },
+  { name: 'Centro', lat: 20.5888, lng: -100.3899 },
+];

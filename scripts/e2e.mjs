@@ -1,5 +1,13 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
 const base = process.env.BASE_URL || 'http://127.0.0.1:3000';
 const adminPassword = process.env.ADMIN_PASSWORD || (process.env.NODE_ENV === 'production' ? '' : 'repara24-dev');
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const cookies = { admin: '', plumber: '', customer: '' };
 
@@ -422,6 +430,8 @@ const lead = await req('/api/webhooks/whatsapp', {
   }),
 });
 assert(lead.job_id, 'WhatsApp debe crear un lead en la cola');
+assert(String(lead.warranty_folio || '').startsWith('R24-GAR-'), 'El lead de WhatsApp debe nacer con folio');
+assert(String(lead.tracking_url || '').includes(`folio=${lead.warranty_folio}`), 'El lead debe traer URL de seguimiento con folio');
 
 const omni = await req('/api/intake/omnichannel', {
   method: 'POST',
@@ -430,12 +440,227 @@ const omni = await req('/api/intake/omnichannel', {
   body: JSON.stringify({ channel: 'email', name: 'Mario', message: 'Necesito destapar la tarja' }),
 });
 assert(omni.job_id, 'El intake omnicanal debe crear un servicio');
+assert(String(omni.warranty_folio || '').startsWith('R24-GAR-'), 'El lead omnicanal debe nacer con folio');
 
 const leads = await req('/api/admin/omnichannel', { roles: ['admin'] });
 const createdLead = leads.leads.find((item) => item.job_id === omni.job_id);
 assert(createdLead, 'El lead omnicanal debe aparecer en admin');
 const deletedLead = await req(`/api/admin/leads/${createdLead.id}`, { method: 'DELETE', roles: ['admin'] });
 assert(deletedLead.ok, 'El admin debe poder eliminar un lead individual');
+
+const waLookup = await req('/api/customer/lookup', {
+  method: 'POST',
+  roles: [],
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ folio: lead.warranty_folio, phone: '4425550101' }),
+});
+assert(waLookup.job.id === lead.job_id, 'El cliente debe seguir un lead omnicanal con folio + teléfono');
+
+const convertLead = (await req('/api/admin/omnichannel', { roles: ['admin'] })).leads.find((item) => item.job_id === lead.job_id);
+assert(convertLead, 'El lead de WhatsApp debe seguir en admin para convertirlo');
+const converted = await req(`/api/admin/leads/${convertLead.id}/convert`, {
+  method: 'POST',
+  roles: ['admin'],
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    service_id: 'svc_fuga',
+    payment_mode: 'pilot_transfer',
+    phone: '4425550101',
+    address: 'Circuito Universidades 77, Zibatá',
+    zone: 'Zibatá',
+  }),
+});
+assert(converted.job.status === 'paid_searching', 'Convertir el lead debe mandarlo al radar');
+assert(converted.job.payment_status === 'pending_on_site', 'La transferencia piloto debe quedar pendiente de cobro');
+assert(String(converted.tracking_url).includes(`folio=${converted.warranty_folio}`), 'La conversión debe devolver el enlace de seguimiento');
+const shareText = `Repara24 · Folio ${converted.warranty_folio}\nSigue tu pedido aquí: ${converted.tracking_url}`;
+assert(shareText.includes(converted.tracking_url) && shareText.includes(converted.warranty_folio), 'El mensaje de WhatsApp debe incluir folio y URL');
+
+await req('/api/plumber/pl_carlos/online', {
+  method: 'POST',
+  roles: ['plumber'],
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ online: true }),
+});
+const radarAfterConvert = await req('/api/plumber/radar', { roles: ['plumber'] });
+assert(radarAfterConvert.open_jobs.some((job) => job.id === converted.job.id), 'El pedido convertido debe aparecer en el radar');
+const acceptedConverted = await req(`/api/jobs/${converted.job.id}/accept`, {
+  method: 'POST',
+  roles: ['plumber'],
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ plumber_id: 'pl_carlos' }),
+});
+assert(acceptedConverted.status === 'accepted', 'El plomero debe poder aceptar un lead convertido');
+
+const manualOrder = await req('/api/admin/orders', {
+  method: 'POST',
+  roles: ['admin'],
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    channel: 'phone',
+    name: 'Pedido Manual',
+    phone: '4425550133',
+    address: 'Av. Antea 100, Juriquilla',
+    zone: 'Juriquilla',
+    message: 'Se tapó la tarja de la cocina y huele mal.',
+    service_id: 'svc_lavabo',
+    payment_mode: 'demo',
+  }),
+});
+assert(manualOrder.job.status === 'paid_searching', 'El pedido manual de admin debe salir al radar');
+assert(String(manualOrder.tracking_url).includes('/?folio='), 'El pedido manual debe traer URL de seguimiento');
+
+const bookForm = new FormData();
+bookForm.append('service_id', 'svc_wc');
+bookForm.append('problem_text', 'El WC del baño principal no baja desde anoche.');
+bookForm.append('photo', jpegBlob(), 'problema.jpg');
+bookForm.append('zone', 'Zibatá');
+bookForm.append('address', 'Paseo de la República 55, Zibatá');
+bookForm.append('customer_name', 'Cliente Uber');
+bookForm.append('customer_phone', '4425550144');
+bookForm.append('payment_mode', 'pilot_cash');
+const booked = await req('/api/jobs/book', { method: 'POST', roles: [], body: bookForm });
+assert(booked.status === 'paid_searching', 'El pedido en 3 pasos con efectivo debe salir al radar');
+assert(booked.payment_status === 'pending_on_site', 'El efectivo piloto debe quedar pendiente de cobro');
+assert(booked.warranty_folio, 'El pedido rápido debe generar folio al instante');
+const live = await req(`/api/jobs/${booked.id}/live?role=customer`, { roles: ['customer'] });
+assert(live.live === true && live.job.id === booked.id, 'El seguimiento en vivo debe devolver el pedido actual');
+
+const firstDevice = cookies.customer;
+cookies.customer = '';
+const secondLookup = await req('/api/customer/lookup', {
+  method: 'POST',
+  roles: [],
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ folio: booked.warranty_folio, phone: '4425550144' }),
+});
+assert(secondLookup.job.id === booked.id, 'El segundo dispositivo debe recuperar el mismo pedido');
+const secondDevice = cookies.customer;
+assert(firstDevice && secondDevice && firstDevice !== secondDevice, 'Cada dispositivo debe recibir su propia sesión');
+cookies.customer = firstDevice;
+const firstStill = await req('/api/jobs?role=customer', { roles: ['customer'] });
+assert(firstStill.some((job) => job.id === booked.id), 'Buscar el folio en otro celular no debe cerrar la primera sesión');
+cookies.customer = secondDevice;
+const secondStill = await req('/api/jobs?role=customer', { roles: ['customer'] });
+assert(secondStill.some((job) => job.id === booked.id), 'El segundo dispositivo debe seguir viendo el pedido');
+
+const marked = await req(`/api/admin/jobs/${booked.id}/mark-paid`, { method: 'POST', roles: ['admin'] });
+assert(marked.payment_status === 'held', 'El operador debe poder marcar el cobro piloto como pagado');
+
+const deactivated = await req('/api/admin/services/svc_boiler', {
+  method: 'PATCH',
+  roles: ['admin'],
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ active: false }),
+});
+assert(deactivated.active === 0, 'El admin debe poder desactivar un servicio');
+const bootAfter = await req('/api/bootstrap', { anonymous: true, roles: [] });
+assert(!bootAfter.services.some((service) => service.id === 'svc_boiler'), 'El bootstrap público no debe listar servicios desactivados');
+const adminCatalog = await req('/api/admin/overview', { roles: ['admin'] });
+assert(adminCatalog.services.some((service) => service.id === 'svc_boiler'), 'El admin sí debe ver servicios desactivados');
+await req('/api/admin/services/svc_boiler', {
+  method: 'PATCH',
+  roles: ['admin'],
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ active: true }),
+});
+
+async function waitForHealth(url, tries = 40) {
+  for (let i = 0; i < tries; i += 1) {
+    try {
+      const response = await fetch(`${url}/api/health`);
+      if (response.ok) return;
+    } catch {
+      // The production child process is still booting.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  throw new Error('El servidor de producción de prueba no arrancó.');
+}
+
+const prodDir = fs.mkdtempSync(path.join(os.tmpdir(), 'repara24-prod-'));
+const prodPort = 3200 + Math.floor(Math.random() * 200);
+const prodUrl = `http://127.0.0.1:${prodPort}`;
+const prod = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server/index.js'], {
+  cwd: ROOT,
+  env: {
+    ...process.env,
+    NODE_ENV: 'production',
+    PORT: String(prodPort),
+    ADMIN_PASSWORD: 'prod-admin-e2e',
+    DATA_DIR: prodDir,
+    UPLOAD_DIR: path.join(prodDir, 'uploads'),
+    PRIVATE_DIR: path.join(prodDir, 'private'),
+    WHATSAPP_APP_SECRET: '',
+    OMNICHANNEL_WEBHOOK_SECRET: '',
+  },
+  stdio: 'pipe',
+});
+try {
+  await waitForHealth(prodUrl);
+  const unsignedWa = await fetch(`${prodUrl}/api/webhooks/whatsapp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: 'spam' }),
+  });
+  assert([401, 403].includes(unsignedWa.status), 'En producción un webhook de WhatsApp sin secreto debe rechazarse');
+  const unsignedWaBody = await unsignedWa.json();
+  assert(/WHATSAPP_APP_SECRET|firma/i.test(unsignedWaBody.error || ''), 'El rechazo de WhatsApp debe explicar el secreto faltante');
+  const unsignedOmni = await fetch(`${prodUrl}/api/intake/omnichannel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ channel: 'web', message: 'spam' }),
+  });
+  assert([401, 403].includes(unsignedOmni.status), 'En producción el intake omnicanal sin secreto debe rechazarse');
+  const hsts = await fetch(`${prodUrl}/api/health`, { headers: { 'X-Forwarded-Proto': 'https' } });
+  assert((hsts.headers.get('strict-transport-security') || '').includes('max-age='), 'En HTTPS de producción debe enviarse HSTS');
+} finally {
+  prod.kill('SIGTERM');
+  fs.rmSync(prodDir, { recursive: true, force: true });
+}
+
+const signedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'repara24-signed-'));
+const signedPort = 3400 + Math.floor(Math.random() * 200);
+const signedUrl = `http://127.0.0.1:${signedPort}`;
+const waSecret = 'wa-secret-e2e';
+const signed = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server/index.js'], {
+  cwd: ROOT,
+  env: {
+    ...process.env,
+    NODE_ENV: 'production',
+    PORT: String(signedPort),
+    ADMIN_PASSWORD: 'prod-admin-e2e',
+    DATA_DIR: signedDir,
+    UPLOAD_DIR: path.join(signedDir, 'uploads'),
+    PRIVATE_DIR: path.join(signedDir, 'private'),
+    WHATSAPP_APP_SECRET: waSecret,
+    OMNICHANNEL_WEBHOOK_SECRET: 'omni-secret-e2e',
+  },
+  stdio: 'pipe',
+});
+try {
+  await waitForHealth(signedUrl);
+  const payload = JSON.stringify({
+    object: 'whatsapp_business_account',
+    entry: [{ changes: [{ value: { contacts: [{ profile: { name: 'Firma' } }], messages: [{ from: '524425550188', text: { body: 'Fuga firmada' } }] } }] }],
+  });
+  const bad = await fetch(`${signedUrl}/api/webhooks/whatsapp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': 'sha256=deadbeef' },
+    body: payload,
+  });
+  assert(bad.status === 401, 'Una firma inválida de WhatsApp debe devolver 401');
+  const digest = crypto.createHmac('sha256', waSecret).update(payload).digest('hex');
+  const good = await fetch(`${signedUrl}/api/webhooks/whatsapp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': `sha256=${digest}` },
+    body: payload,
+  });
+  assert(good.ok, 'Una firma válida de WhatsApp debe aceptarse en producción');
+} finally {
+  signed.kill('SIGTERM');
+  fs.rmSync(signedDir, { recursive: true, force: true });
+}
 
 await req('/api/plumbers/logout', { method: 'POST', roles: ['plumber'] });
 cookies.plumber = '';

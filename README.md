@@ -31,16 +31,16 @@ La app es un servidor Node 22 con Express. El build es `npm ci && npm run build`
 
 Los datos viven en un archivo SQLite (`data/repara24.sqlite`) y las fotos en `uploads/`. En Render puedes usar `render.yaml`, que monta un disco en `/var/data` y guarda ahí la base y las fotos. Railway puede construir el `Dockerfile`. Vercel no encaja bien: necesita un proceso largo y disco persistente, no funciones serverless.
 
-Configura `ADMIN_PASSWORD` en producción. Si configuras `WHATSAPP_APP_SECRET` o `OMNICHANNEL_WEBHOOK_SECRET`, los webhooks exigen firma HMAC. El healthcheck es `GET /api/health` y consulta SQLite. El operador autenticado puede descargar un respaldo en `GET /api/admin/backup`.
+Configura `ADMIN_PASSWORD` en producción. En producción, `WHATSAPP_APP_SECRET` y `OMNICHANNEL_WEBHOOK_SECRET` son obligatorios para los webhooks públicos: si faltan o la firma no es válida, la entrada se rechaza. Desde `/admin` el operador puede capturar leads y pedidos a mano sin esas firmas. El healthcheck es `GET /api/health` y consulta SQLite. El operador autenticado puede descargar un respaldo en `GET /api/admin/backup`.
 
 Sin llaves de Stripe o de IA, el piloto usa el pago demo y el motor local de diagnóstico. Si configuras `OPENAI_API_KEY` o `ANTHROPIC_API_KEY`, el diagnóstico usa ese modelo. Si configuras `STRIPE_SECRET_KEY`, el cobro puede ir por Stripe Checkout en MXN.
 
 ## Flujo de prueba
 
-1. En Cliente (`/`), pide un plomero, escribe tu nombre y teléfono, marca el pin en Zibatá, describe el problema, contesta el diagnóstico, sube una foto y paga con **Pagar ahora (Modo Piloto / Demo)**. Guarda el folio; puedes volver con folio + teléfono.
-2. En `/plomero`, entra con `4428001001` y PIN `1234`, acepta el servicio, avanza el trabajo, manda un adicional si hace falta y sube la foto de cierre.
-3. Vuelve a Cliente, aprueba el adicional si lo hubo, confirma el trabajo, califica y revisa el folio de garantía. También puedes cancelar antes de confirmar.
-4. En `/admin` entra con la contraseña de operador y revisa comisiones, catálogo, verificación, disputas, SPEI y la pestaña Omnicanal. Desde ahí puedes cancelar o eliminar un servicio, lead o plomero sin borrar toda la base.
+1. En Cliente (`/`), pide un plomero en 3 pasos: elige el servicio con precio cerrado, pon domicilio y teléfono, y confirma con **Tarjeta / Demo** o **Transferencia / Efectivo al finalizar**. Guarda el folio; puedes volver con folio + teléfono desde otro celular.
+2. En `/plomero`, entra con `4428001001` y PIN `1234`, ponte en línea, acepta el pedido, avanza el trabajo, manda un adicional si hace falta y sube la foto de cierre.
+3. Vuelve a Cliente, sigue el pedido en vivo, aprueba el adicional si lo hubo, confirma el trabajo, califica y revisa el folio de garantía. También puedes cancelar antes de confirmar.
+4. En `/admin` entra con la contraseña de operador. En **Leads omnicanal** convierte un lead o crea un pedido manual y mándalo al radar. En **Pagos y Respaldo** marca cobros piloto y SPEI. También puedes cancelar o eliminar un servicio, lead o plomero sin borrar toda la base.
 
 Los documentos de identidad de los plomeros (INE) solo los ve el operador autenticado o el propio plomero.
 

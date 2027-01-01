@@ -13,7 +13,12 @@ export function clientIp(req) {
   return String(req.ip || req.socket?.remoteAddress || 'unknown');
 }
 
-export function applySecurityHeaders(_req, res, next) {
+function requestIsHttps(req) {
+  const forwarded = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return forwarded === 'https' || req.secure === true || req.protocol === 'https';
+}
+
+export function applySecurityHeaders(req, res, next) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -34,6 +39,9 @@ export function applySecurityHeaders(_req, res, next) {
       "form-action 'self'",
     ].join('; ')
   );
+  if (process.env.NODE_ENV === 'production' && requestIsHttps(req)) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   next();
 }
 
@@ -183,9 +191,20 @@ export function omnichannelSecretConfigured() {
   return Boolean(String(process.env.OMNICHANNEL_WEBHOOK_SECRET || '').trim());
 }
 
+function isProductionEnv() {
+  return process.env.NODE_ENV === 'production';
+}
+
 export function assertWhatsappSignature(req) {
   const secret = String(process.env.WHATSAPP_APP_SECRET || '').trim();
   if (!secret) {
+    if (isProductionEnv()) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'El webhook de WhatsApp no está configurado. Define WHATSAPP_APP_SECRET en el servidor antes de recibir mensajes reales.',
+      };
+    }
     if (!warnedWhatsapp) {
       warnedWhatsapp = true;
       console.warn('WHATSAPP_APP_SECRET no está definido. El webhook de WhatsApp acepta solicitudes sin firma (modo demo).');
@@ -195,7 +214,7 @@ export function assertWhatsappSignature(req) {
   const raw = req.rawBody || Buffer.from(JSON.stringify(req.body || {}));
   const header = req.headers['x-hub-signature-256'];
   if (!verifyHubSignature(raw, header, secret)) {
-    return { ok: false, error: 'La firma del webhook de WhatsApp no es válida.' };
+    return { ok: false, status: 401, error: 'La firma del webhook de WhatsApp no es válida.' };
   }
   return { ok: true, demo: false };
 }
@@ -203,6 +222,13 @@ export function assertWhatsappSignature(req) {
 export function assertOmnichannelSignature(req) {
   const secret = String(process.env.OMNICHANNEL_WEBHOOK_SECRET || '').trim();
   if (!secret) {
+    if (isProductionEnv()) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'El webhook omnicanal no está configurado. Define OMNICHANNEL_WEBHOOK_SECRET en el servidor antes de recibir leads reales.',
+      };
+    }
     if (!warnedOmni) {
       warnedOmni = true;
       console.warn('OMNICHANNEL_WEBHOOK_SECRET no está definido. El intake omnicanal acepta solicitudes sin firma (modo demo).');
@@ -212,7 +238,7 @@ export function assertOmnichannelSignature(req) {
   const raw = req.rawBody || Buffer.from(JSON.stringify(req.body || {}));
   const header = req.headers['x-omnichannel-signature'] || req.headers['x-webhook-signature'];
   if (!verifySharedHmac(raw, header, secret)) {
-    return { ok: false, error: 'La firma del webhook omnicanal no es válida.' };
+    return { ok: false, status: 401, error: 'La firma del webhook omnicanal no es válida.' };
   }
   return { ok: true, demo: false };
 }

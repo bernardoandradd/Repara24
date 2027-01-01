@@ -14,7 +14,7 @@ import {
   ROOT,
   nowIso,
   uid,
-  warrantyFolio,
+  uniqueWarrantyFolio,
   getSettings,
   parseJson,
   haversineKm,
@@ -27,7 +27,7 @@ import {
 } from './db.js';
 import { seedIfEmpty } from './seed.js';
 import { runDiagnostic, summarizeAnswers } from './diagnostic.js';
-import { feeBreakdown, listServices, matchCatalog, validateFeeSettings } from './pricing.js';
+import { feeBreakdown, getActiveService, listServices, matchCatalog, validateFeeSettings } from './pricing.js';
 import {
   ADMIN_COOKIE,
   PLUMBER_COOKIE,
@@ -87,6 +87,17 @@ const CANCELLABLE_STATUSES = new Set([
   'on_site',
   'awaiting_change_order',
 ]);
+const RADAR_PAYMENT_STATUSES = new Set(['held', 'pending_on_site']);
+const PILOT_PAYMENT_MODES = new Set(['pilot_cash', 'pilot_transfer']);
+const ZONE_COORDS = {
+  Zibatá: { lat: 20.6695, lng: -100.3408 },
+  'El Refugio': { lat: 20.6548, lng: -100.3612 },
+  Juriquilla: { lat: 20.7015, lng: -100.4468 },
+  Zakia: { lat: 20.6862, lng: -100.3275 },
+  Jurica: { lat: 20.6768, lng: -100.4472 },
+  Centro: { lat: 20.5888, lng: -100.3899 },
+  Querétaro: { lat: 20.5888, lng: -100.3899 },
+};
 
 seedIfEmpty();
 ensureDemoPins();
@@ -339,7 +350,6 @@ function requireCustomerJob(req, res, job) {
 }
 
 function issueCustomerSession(res, customerId) {
-  destroySessionsFor({ role: 'customer', customerId });
   const session = createSession({ role: 'customer', customerId });
   setSessionCookie(res, CUSTOMER_COOKIE, session.token);
   return session;
@@ -462,7 +472,116 @@ function plumberOwnsJob(plumber, job) {
 function plumberCanViewJob(plumber, job) {
   if (!plumber || !job) return false;
   if (job.plumber_id === plumber.id) return true;
-  return job.status === 'paid_searching' && job.payment_status === 'held' && !job.plumber_id;
+  return job.status === 'paid_searching' && RADAR_PAYMENT_STATUSES.has(job.payment_status) && !job.plumber_id;
+}
+
+function jobIsOnRadar(job) {
+  return Boolean(job && job.status === 'paid_searching' && RADAR_PAYMENT_STATUSES.has(job.payment_status) && !job.plumber_id);
+}
+
+function coordsForZone(zone, lat, lng) {
+  const named = ZONE_COORDS[String(zone || '').trim()];
+  const nextLat = Number(lat);
+  const nextLng = Number(lng);
+  if (Number.isFinite(nextLat) && Number.isFinite(nextLng)) {
+    return { lat: nextLat, lng: nextLng };
+  }
+  if (named) return named;
+  return { ...MAP_CENTER };
+}
+
+function trackingPath(folio) {
+  return folio ? `/?folio=${encodeURIComponent(folio)}` : '/';
+}
+
+function trackingUrl(req, folio) {
+  return `${publicBase(req)}${trackingPath(folio)}`;
+}
+
+function paymentLabel(job) {
+  if (!job) return 'Sin pago';
+  if (job.payment_mode === 'pilot_cash') return 'Efectivo al finalizar';
+  if (job.payment_mode === 'pilot_transfer') return 'Transferencia piloto';
+  if (job.payment_mode === 'stripe') return 'Tarjeta';
+  if (job.payment_mode === 'demo') return 'Pagado / Demo';
+  if (job.payment_status === 'pending_on_site') return 'Pago en sitio / Transferencia piloto';
+  if (job.payment_status === 'held') return 'Pago retenido';
+  return job.payment_status || 'Sin pago';
+}
+
+function applyCatalogQuote(jobId, { service, customName, customPrice, problemText }) {
+  const quoted = Math.round(Number(customPrice != null ? customPrice : service?.price_mxn) || 0);
+  if (quoted <= 0) {
+    const error = new Error('El precio debe ser mayor a cero.');
+    error.status = 400;
+    throw error;
+  }
+  const fees = feeBreakdown(quoted);
+  const name = customName || service?.name || 'Servicio de plomería';
+  db.prepare(
+    `UPDATE jobs SET pricing_tier = ?, service_id = ?, service_name = ?,
+      quoted_mxn = ?, customer_fee_mxn = ?, total_mxn = ?, platform_fee_mxn = ?, plumber_payout_mxn = ?,
+      problem_text = COALESCE(?, problem_text)
+     WHERE id = ?`
+  ).run(
+    service ? 'catalog' : 'custom',
+    service?.id || null,
+    name,
+    fees.quoted_mxn,
+    fees.customer_fee_mxn,
+    fees.total_mxn,
+    fees.platform_fee_mxn,
+    fees.plumber_payout_mxn,
+    problemText || null,
+    jobId
+  );
+  return getJob(jobId);
+}
+
+function dispatchJobToRadar(jobId, { paymentMode, paymentStatus }) {
+  const job = getJob(jobId);
+  if (!job) {
+    const error = new Error('Servicio no encontrado');
+    error.status = 404;
+    throw error;
+  }
+  const folio = job.warranty_folio || uniqueWarrantyFolio();
+  db.prepare(
+    `UPDATE jobs SET status = 'paid_searching', payment_status = ?, payment_mode = ?,
+      warranty_folio = ?, paid_at = ?, schedule_date = COALESCE(schedule_date, ?),
+      schedule_window = COALESCE(schedule_window, 'Lo antes posible')
+     WHERE id = ?`
+  ).run(
+    paymentStatus,
+    paymentMode,
+    folio,
+    nowIso(),
+    new Date().toISOString().slice(0, 10),
+    jobId
+  );
+  addMessage(
+    jobId,
+    'system',
+    paymentStatus === 'pending_on_site'
+      ? `Pedido publicado en el radar. Folio ${folio}. El pago se cobra al finalizar (${paymentLabel({ payment_mode: paymentMode, payment_status: paymentStatus })}).`
+      : `Pago retenido en garantía. Folio ${folio}. Estamos buscando un plomero verificado cerca de ti.`
+  );
+  return getJob(jobId);
+}
+
+function resolvePaymentChoice(rawMode) {
+  const mode = String(rawMode || 'demo').trim();
+  if (mode === 'stripe') return { paymentMode: 'stripe', paymentStatus: 'held' };
+  if (mode === 'demo' || mode === 'paid_demo') return { paymentMode: 'demo', paymentStatus: 'held' };
+  if (mode === 'pilot_cash' || mode === 'cash' || mode === 'efectivo') {
+    return { paymentMode: 'pilot_cash', paymentStatus: 'pending_on_site' };
+  }
+  if (mode === 'pilot_transfer' || mode === 'transfer' || mode === 'transferencia') {
+    return { paymentMode: 'pilot_transfer', paymentStatus: 'pending_on_site' };
+  }
+  const error = new Error('Elige un método de pago válido.');
+  error.status = 400;
+  throw error;
 }
 
 function getCustomer(id) {
@@ -565,7 +684,7 @@ function markPaid(jobId, mode, sessionId = null) {
   const job = getJob(jobId);
   if (!job) throw new Error('Servicio no encontrado');
   if (job.payment_status === 'held' || job.payment_status === 'released') return job;
-  const folio = job.warranty_folio || warrantyFolio();
+  const folio = job.warranty_folio || uniqueWarrantyFolio();
   db.prepare(
     `UPDATE jobs SET status = 'paid_searching', payment_status = 'held', payment_mode = ?, stripe_session_id = ?,
       warranty_folio = ?, paid_at = ? WHERE id = ?`
@@ -578,21 +697,26 @@ function markPaid(jobId, mode, sessionId = null) {
   return getJob(jobId);
 }
 
+function createPayoutIfNeeded(job) {
+  if (!job?.plumber_id) return;
+  const existing = db.prepare('SELECT id FROM payouts WHERE job_id = ?').get(job.id);
+  if (existing) return;
+  db.prepare(
+    `INSERT INTO payouts (id, plumber_id, job_id, amount_mxn, status, created_at)
+     VALUES (?, ?, ?, ?, 'ready', ?)`
+  ).run(uid('pay'), job.plumber_id, job.id, job.plumber_payout_mxn, nowIso());
+}
+
 function releaseJob(jobId, reason) {
   const job = getJob(jobId);
-  if (!job || job.payment_status === 'released') return job;
+  if (!job || job.status === 'released') return job;
   const until = new Date(Date.now() + 30 * 86400 * 1000).toISOString();
+  const pendingPilot = job.payment_status === 'pending_on_site';
   db.prepare(
-    `UPDATE jobs SET status = 'released', payment_status = 'released', released_at = ?, warranty_until = ? WHERE id = ?`
-  ).run(nowIso(), until, jobId);
+    `UPDATE jobs SET status = 'released', payment_status = ?, released_at = ?, warranty_until = ? WHERE id = ?`
+  ).run(pendingPilot ? 'pending_on_site' : 'released', nowIso(), until, jobId);
   if (job.plumber_id) {
-    const existing = db.prepare('SELECT id FROM payouts WHERE job_id = ?').get(jobId);
-    if (!existing) {
-      db.prepare(
-        `INSERT INTO payouts (id, plumber_id, job_id, amount_mxn, status, created_at)
-         VALUES (?, ?, ?, ?, 'ready', ?)`
-      ).run(uid('pay'), job.plumber_id, jobId, job.plumber_payout_mxn, nowIso());
-    }
+    if (!pendingPilot) createPayoutIfNeeded(job);
     db.prepare(
       `UPDATE plumbers SET jobs_completed = jobs_completed + 1,
         priority_score = MIN(100, priority_score + 0.4) WHERE id = ?`
@@ -601,16 +725,39 @@ function releaseJob(jobId, reason) {
   addMessage(
     jobId,
     'system',
-    `${reason} El pago se liberó al plomero. Garantía digital ${job.warranty_folio} vigente 30 días.`
+    pendingPilot
+      ? `${reason} El operador confirmará el cobro en sitio o por transferencia. Garantía digital ${job.warranty_folio} vigente 30 días.`
+      : `${reason} El pago se liberó al plomero. Garantía digital ${job.warranty_folio} vigente 30 días.`
   );
   return getJob(jobId);
+}
+
+function markPilotCollected(jobId) {
+  const job = getJob(jobId);
+  if (!job) {
+    const error = new Error('Servicio no encontrado');
+    error.status = 404;
+    throw error;
+  }
+  if (!PILOT_PAYMENT_MODES.has(job.payment_mode) && job.payment_status !== 'pending_on_site') {
+    const error = new Error('Este servicio no está pendiente de cobro piloto.');
+    error.status = 400;
+    throw error;
+  }
+  if (job.payment_status === 'released') return job;
+  const nextStatus = job.status === 'released' ? 'released' : 'held';
+  db.prepare(`UPDATE jobs SET payment_status = ? WHERE id = ?`).run(nextStatus, job.id);
+  const updated = getJob(job.id);
+  if (updated.status === 'released') createPayoutIfNeeded(updated);
+  addMessage(job.id, 'system', 'El operador confirmó el cobro piloto. El pago queda registrado.');
+  return getJob(job.id);
 }
 
 function autoReleaseDueJobs() {
   const cutoff = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
   const due = db
     .prepare(
-      `SELECT id FROM jobs WHERE status = 'completed' AND payment_status = 'held'
+      `SELECT id FROM jobs WHERE status = 'completed' AND payment_status IN ('held', 'pending_on_site')
        AND (dispute_status IS NULL OR dispute_status != 'open') AND completed_at IS NOT NULL AND completed_at <= ?`
     )
     .all(cutoff);
@@ -656,6 +803,8 @@ function serializeJob(job, viewer = {}) {
     payment_status: job.payment_status,
     payment_mode: job.payment_mode,
     warranty_folio: job.warranty_folio,
+    tracking_path: trackingPath(job.warranty_folio),
+    payment_label: paymentLabel(job),
     warranty_until: job.warranty_until,
     dispute_reason: job.dispute_reason,
     dispute_status: job.dispute_status,
@@ -1027,7 +1176,7 @@ app.get('/api/bootstrap', (_req, res) => {
     stripe_enabled: Boolean(stripe),
     ai_enabled: Boolean(process.env.OPENAI_API_KEY || process.env.ANTHROPIC_API_KEY),
     settings: getSettings(),
-    services: listServices({ activeOnly: false }),
+    services: listServices({ activeOnly: true }),
     plumbers,
     map_center: MAP_CENTER,
   }));
@@ -1087,7 +1236,7 @@ app.get('/api/jobs', (req, res) => {
     rows = db
       .prepare(
         `SELECT * FROM jobs
-         WHERE plumber_id = ? OR (status = 'paid_searching' AND payment_status = 'held')
+         WHERE plumber_id = ? OR (status = 'paid_searching' AND payment_status IN ('held', 'pending_on_site'))
          ORDER BY created_at DESC`
       )
       .all(req.plumber.id);
@@ -1117,6 +1266,30 @@ app.get('/api/jobs/:id', (req, res) => {
   if (role === 'customer' && !requireCustomerJob(req, res, job)) return;
   const payload = serializeJob(job, { role });
   res.json(role === 'customer' ? scrubPublicPayload(payload) : payload);
+});
+
+app.get('/api/jobs/:id/live', (req, res) => {
+  autoReleaseDueJobs();
+  const job = getJob(req.params.id);
+  if (!job) return httpError(res, 404, 'Servicio no encontrado');
+  const role = req.query.role || 'customer';
+  if (role === 'plumber') {
+    if (req.suspendedPlumber) return httpError(res, 403, 'Tu cuenta está suspendida. Habla con el operador del piloto.');
+    if (!req.plumber) return httpError(res, 401, 'Entra con tu teléfono y PIN de 4 dígitos.');
+    if (!plumberCanViewJob(req.plumber, job)) {
+      return httpError(res, 403, 'Solo puedes ver tus servicios asignados.');
+    }
+  } else if (role === 'admin') {
+    if (!req.adminSession) return httpError(res, 401, 'Inicia sesión de operador para continuar.');
+  } else if (!requireCustomerJob(req, res, job)) {
+    return;
+  }
+  const payload = serializeJob(job, { role });
+  res.json({
+    live: true,
+    polled_at: nowIso(),
+    job: role === 'customer' ? scrubPublicPayload(payload) : payload,
+  });
 });
 
 app.post('/api/jobs/:id/problem', (req, res) => {
@@ -1204,6 +1377,77 @@ app.post('/api/jobs/:id/pay-demo', (req, res) => {
   if (!job.total_mxn) return httpError(res, 400, 'Todavía no hay cotización.');
   const paid = markPaid(job.id, 'demo');
   res.json(serializeJob(paid, { role: 'customer' }));
+});
+
+app.post('/api/jobs/:id/pay-pilot', (req, res) => {
+  const job = getJob(req.params.id);
+  if (!requireCustomerJob(req, res, job)) return;
+  if (!job.total_mxn) return httpError(res, 400, 'Todavía no hay cotización.');
+  try {
+    const choice = resolvePaymentChoice(req.body?.method || req.body?.payment_mode || 'pilot_cash');
+    if (!PILOT_PAYMENT_MODES.has(choice.paymentMode)) {
+      return httpError(res, 400, 'Usa transferencia o efectivo al finalizar para el cobro piloto.');
+    }
+    const paid = dispatchJobToRadar(job.id, choice);
+    res.json(serializeJob(paid, { role: 'customer' }));
+  } catch (error) {
+    httpError(res, error.status || 400, error.message);
+  }
+});
+
+app.post('/api/jobs/book', upload.single('photo'), (req, res) => {
+  if (req.file && !rejectInvalidImages(req, res)) return;
+  const name = req.body.customer_name || req.customer?.name;
+  const phone = req.body.customer_phone || req.customer?.phone;
+  if (!isValidCustomerName(name)) return httpError(res, 400, 'Escribe tu nombre.');
+  if (!isMexicanPhone(phone)) return httpError(res, 400, 'Escribe tu teléfono a 10 dígitos.');
+  const service = getActiveService(req.body.service_id);
+  if (!service) return httpError(res, 400, 'Elige un servicio del catálogo.');
+  const problem = String(req.body.problem_text || '').trim();
+  if (problem.length < 8) return httpError(res, 400, 'Cuéntanos un poco más del problema.');
+  const address = String(req.body.address || '').trim();
+  if (address.length < 5) return httpError(res, 400, 'Escribe la calle, número o colonia.');
+  if (!req.file) return httpError(res, 400, 'Sube una foto del problema.');
+
+  const zone = String(req.body.zone || '').trim();
+  const coords = coordsForZone(zone, req.body.lat, req.body.lng);
+  const customer = upsertCustomer({ name, phone });
+  issueCustomerSession(res, customer.id);
+
+  const id = uid('job');
+  db.prepare(
+    `INSERT INTO jobs (
+      id, customer_id, status, lat, lng, address, address_refs, zone, problem_text, channel, created_at, payment_status, warranty_folio
+    ) VALUES (?, ?, 'quoted', ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?)`
+  ).run(
+    id,
+    customer.id,
+    coords.lat,
+    coords.lng,
+    address,
+    String(req.body.address_refs || '').trim(),
+    zone || zoneFromCoords(coords.lat, coords.lng),
+    problem,
+    req.body.channel || 'web',
+    nowIso(),
+    uniqueWarrantyFolio()
+  );
+  addPhoto(id, 'problem', `/uploads/${req.file.filename}`);
+  applyCatalogQuote(id, { service, problemText: problem });
+  const accessToken = issueJobAccess(id);
+
+  try {
+    const paymentMode = String(req.body.payment_mode || 'demo');
+    if (paymentMode === 'stripe' && stripe) {
+      const job = getJob(id);
+      return res.status(201).json(serializeCustomerJob(job, { access_token: accessToken, checkout_required: true }));
+    }
+    const choice = resolvePaymentChoice(paymentMode === 'stripe' ? 'demo' : paymentMode);
+    const dispatched = dispatchJobToRadar(id, choice);
+    res.status(201).json(serializeCustomerJob(dispatched, { access_token: accessToken }));
+  } catch (error) {
+    httpError(res, error.status || 400, error.message);
+  }
 });
 
 app.post('/api/jobs/:id/checkout', async (req, res) => {
@@ -1534,7 +1778,7 @@ app.get('/api/plumber/radar', (req, res) => {
   const plumber = req.plumber;
   if (!plumber) return httpError(res, 404, 'Plomero no encontrado');
   const open = db
-    .prepare(`SELECT * FROM jobs WHERE status = 'paid_searching' AND payment_status = 'held' ORDER BY paid_at DESC`)
+    .prepare(`SELECT * FROM jobs WHERE status = 'paid_searching' AND payment_status IN ('held', 'pending_on_site') ORDER BY paid_at DESC`)
     .all()
     .filter((job) => haversineKm(plumber.lat, plumber.lng, job.lat, job.lng) <= plumber.radius_km + 2)
     .map((job) => serializeJob(job, { role: 'plumber' }));
@@ -1692,13 +1936,24 @@ app.get('/api/admin/overview', (_req, res) => {
     jobs,
     plumbers,
     payouts,
-    leads: db.prepare('SELECT * FROM omnichannel_leads ORDER BY created_at DESC LIMIT 50').all(),
+    leads: db.prepare('SELECT * FROM omnichannel_leads ORDER BY created_at DESC LIMIT 50').all().map((lead) => {
+      const job = lead.job_id ? getJob(lead.job_id) : null;
+      return {
+        ...lead,
+        warranty_folio: job?.warranty_folio || null,
+        job_status: job?.status || null,
+        converted: Boolean(job && job.status !== 'lead'),
+      };
+    }),
+    pending_pilot_jobs: jobs.filter((j) => j.payment_status === 'pending_on_site' && j.status !== 'cancelled'),
     stats: {
       open_jobs: jobs.filter((j) => j.status === 'paid_searching').length,
       active_jobs: jobs.filter((j) => ['accepted', 'en_route', 'on_site', 'awaiting_change_order', 'completed'].includes(j.status)).length,
       disputes: jobs.filter((j) => j.dispute_status === 'open').length,
       pending_plumbers: plumbers.filter((p) => p.verification === 'pending').length,
       ready_payouts: payouts.filter((p) => p.status === 'ready').length,
+      pending_pilot: jobs.filter((j) => j.payment_status === 'pending_on_site' && j.status !== 'cancelled').length,
+      open_leads: db.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE status = 'lead'`).get().n,
     },
   });
 });
@@ -1873,32 +2128,39 @@ app.post('/api/admin/reset-seed', (req, res) => {
   res.json({ ok: true });
 });
 
-function createOmnichannelLead({ channel, name, phone, message, address, lat, lng, payload }) {
+function createOmnichannelLead({ channel, name, phone, message, address, lat, lng, zone, payload }) {
   const leadId = uid('lead');
-  let jobId = null;
-  const customerId = uid('cust');
-  db.prepare(
-    'INSERT INTO customers (id, name, phone, rating_avg, rating_count, created_at) VALUES (?, ?, ?, 5, 0, ?)'
-  ).run(customerId, name || 'Lead omnicanal', phone || null, nowIso());
+  const normalizedPhone = phone ? normalizePhone(phone) : '';
+  const customer = normalizedPhone.length >= 10
+    ? upsertCustomer({ name: name || 'Lead omnicanal', phone: normalizedPhone })
+    : (() => {
+        const customerId = uid('cust');
+        db.prepare(
+          'INSERT INTO customers (id, name, phone, rating_avg, rating_count, created_at) VALUES (?, ?, ?, 5, 0, ?)'
+        ).run(customerId, name || 'Lead omnicanal', phone || null, nowIso());
+        return getCustomer(customerId);
+      })();
 
-  const jobLat = Number.isFinite(Number(lat)) ? Number(lat) : MAP_CENTER.lat;
-  const jobLng = Number.isFinite(Number(lng)) ? Number(lng) : MAP_CENTER.lng;
-  jobId = uid('job');
+  const coords = coordsForZone(zone, lat, lng);
+  const jobId = uid('job');
+  const folio = uniqueWarrantyFolio();
   db.prepare(
     `INSERT INTO jobs (
-      id, customer_id, status, lat, lng, address, zone, problem_text, channel, created_at, payment_status
-    ) VALUES (?, ?, 'lead', ?, ?, ?, ?, ?, ?, ?, 'none')`
+      id, customer_id, status, lat, lng, address, zone, problem_text, channel, created_at, payment_status, warranty_folio
+    ) VALUES (?, ?, 'lead', ?, ?, ?, ?, ?, ?, ?, 'none', ?)`
   ).run(
     jobId,
-    customerId,
-    jobLat,
-    jobLng,
+    customer.id,
+    coords.lat,
+    coords.lng,
     address || 'Ubicación por confirmar en Querétaro',
-    zoneFromCoords(jobLat, jobLng),
+    zone || zoneFromCoords(coords.lat, coords.lng),
     message || 'Solicitud recibida por canal externo',
     channel,
-    nowIso()
+    nowIso(),
+    folio
   );
+  issueJobAccess(jobId);
 
   db.prepare(
     `INSERT INTO omnichannel_leads (id, channel, source_ref, name, phone_masked, message, job_id, payload_json, created_at)
@@ -1908,18 +2170,111 @@ function createOmnichannelLead({ channel, name, phone, message, address, lat, ln
     channel,
     payload?.source_ref || null,
     name || null,
-    maskPhone(phone),
+    maskPhone(normalizedPhone || phone),
     message || null,
     jobId,
     JSON.stringify(payload || {}),
     nowIso()
   );
-  return { lead_id: leadId, job_id: jobId };
+  return {
+    lead_id: leadId,
+    job_id: jobId,
+    warranty_folio: folio,
+    tracking_path: trackingPath(folio),
+    customer_id: customer.id,
+  };
+}
+
+function leadPublicView(req, lead) {
+  const job = lead.job_id ? getJob(lead.job_id) : null;
+  const customer = job ? getCustomer(job.customer_id) : null;
+  const folio = job?.warranty_folio || null;
+  return {
+    ...lead,
+    warranty_folio: folio,
+    job_status: job?.status || null,
+    payment_status: job?.payment_status || null,
+    payment_mode: job?.payment_mode || null,
+    service_name: job?.service_name || null,
+    total_mxn: job?.total_mxn || null,
+    zone: job?.zone || null,
+    address: job?.address || null,
+    customer_phone: customer?.phone || null,
+    tracking_url: folio ? trackingUrl(req, folio) : null,
+    converted: Boolean(job && job.status !== 'lead'),
+  };
+}
+
+function convertLeadToRadar(req, lead, body = {}) {
+  const job = lead.job_id ? getJob(lead.job_id) : null;
+  if (!job) {
+    const error = new Error('El lead no tiene un servicio ligado.');
+    error.status = 400;
+    throw error;
+  }
+  if (job.status !== 'lead' && jobIsOnRadar(job)) {
+    return { lead, job, already: true };
+  }
+  if (!['lead', 'draft', 'quoted', 'awaiting_payment'].includes(job.status)) {
+    const error = new Error('Este lead ya se convirtió o el servicio ya avanzó.');
+    error.status = 409;
+    throw error;
+  }
+
+  const customer = getCustomer(job.customer_id);
+  const nextPhone = body.phone || customer?.phone;
+  const nextName = body.name || customer?.name || lead.name;
+  if (!isMexicanPhone(nextPhone)) {
+    const error = new Error('El lead necesita un teléfono a 10 dígitos para que el cliente pueda seguir el folio.');
+    error.status = 400;
+    throw error;
+  }
+  const updatedCustomer = upsertCustomer({ name: nextName, phone: nextPhone });
+  if (updatedCustomer.id !== job.customer_id) {
+    db.prepare('UPDATE jobs SET customer_id = ? WHERE id = ?').run(updatedCustomer.id, job.id);
+  }
+
+  const service = body.service_id ? getActiveService(body.service_id) : null;
+  if (body.service_id && !service) {
+    const error = new Error('Elige un servicio activo del catálogo.');
+    error.status = 400;
+    throw error;
+  }
+  if (!service && !(body.custom_name && body.custom_price_mxn)) {
+    const error = new Error('Elige un servicio del catálogo o una cotización piloto.');
+    error.status = 400;
+    throw error;
+  }
+
+  const address = String(body.address || job.address || '').trim();
+  const zone = String(body.zone || job.zone || '').trim();
+  const coords = coordsForZone(zone, body.lat ?? job.lat, body.lng ?? job.lng);
+  db.prepare(
+    `UPDATE jobs SET address = ?, address_refs = ?, zone = ?, lat = ?, lng = ?, channel = COALESCE(channel, ?) WHERE id = ?`
+  ).run(
+    address || job.address,
+    String(body.address_refs || job.address_refs || '').trim(),
+    zone || zoneFromCoords(coords.lat, coords.lng),
+    coords.lat,
+    coords.lng,
+    lead.channel,
+    job.id
+  );
+
+  applyCatalogQuote(job.id, {
+    service,
+    customName: body.custom_name,
+    customPrice: body.custom_price_mxn,
+    problemText: body.problem_text || job.problem_text || lead.message,
+  });
+  const choice = resolvePaymentChoice(body.payment_mode || body.payment_status || 'pilot_transfer');
+  const dispatched = dispatchJobToRadar(job.id, choice);
+  return { lead, job: dispatched, already: false };
 }
 
 app.post('/api/intake/omnichannel', (req, res) => {
   const signature = assertOmnichannelSignature(req);
-  if (!signature.ok) return httpError(res, 401, signature.error);
+  if (!signature.ok) return httpError(res, signature.status || 401, signature.error);
   const channel = String(req.body.channel || 'web');
   const created = createOmnichannelLead({
     channel,
@@ -1929,9 +2284,14 @@ app.post('/api/intake/omnichannel', (req, res) => {
     address: req.body.address,
     lat: req.body.lat,
     lng: req.body.lng,
+    zone: req.body.zone,
     payload: req.body,
   });
-  res.status(201).json({ ok: true, ...created });
+  res.status(201).json({
+    ok: true,
+    ...created,
+    tracking_url: trackingUrl(req, created.warranty_folio),
+  });
 });
 
 app.get('/api/webhooks/whatsapp', (req, res) => {
@@ -1947,7 +2307,7 @@ app.get('/api/webhooks/whatsapp', (req, res) => {
 
 app.post('/api/webhooks/whatsapp', (req, res) => {
   const signature = assertWhatsappSignature(req);
-  if (!signature.ok) return httpError(res, 401, signature.error);
+  if (!signature.ok) return httpError(res, signature.status || 401, signature.error);
   const body = req.body || {};
   let from = body.From || body.from || null;
   let text = body.Body || body.body || body.message || null;
@@ -1972,11 +2332,16 @@ app.post('/api/webhooks/whatsapp', (req, res) => {
     message: text || 'Mensaje de WhatsApp sin texto',
     payload: body,
   });
-  res.json({ ok: true, ...created });
+  res.json({
+    ok: true,
+    ...created,
+    tracking_url: trackingUrl(req, created.warranty_folio),
+  });
 });
 
 app.get('/api/admin/omnichannel', (req, res) => {
   const base = publicBase(req);
+  const leads = db.prepare('SELECT * FROM omnichannel_leads ORDER BY created_at DESC LIMIT 50').all();
   res.json({
     endpoints: {
       omnichannel: `${base}/api/intake/omnichannel`,
@@ -1984,7 +2349,11 @@ app.get('/api/admin/omnichannel', (req, res) => {
       stripe: `${base}/api/webhooks/stripe`,
     },
     verify_token: process.env.WHATSAPP_VERIFY_TOKEN || 'repara24-piloto',
-    leads: db.prepare('SELECT * FROM omnichannel_leads ORDER BY created_at DESC LIMIT 50').all(),
+    webhook_secrets: {
+      whatsapp_configured: Boolean(String(process.env.WHATSAPP_APP_SECRET || '').trim()),
+      omnichannel_configured: Boolean(String(process.env.OMNICHANNEL_WEBHOOK_SECRET || '').trim()),
+    },
+    leads: leads.map((lead) => leadPublicView(req, lead)),
   });
 });
 
@@ -1997,9 +2366,90 @@ app.post('/api/admin/simulate-whatsapp', (req, res) => {
     address: req.body.address || 'Zibatá, Querétaro',
     lat: MAP_CENTER.lat,
     lng: MAP_CENTER.lng,
+    zone: req.body.zone || 'Zibatá',
     payload: { simulated: true, ...(req.body || {}) },
   });
-  res.status(201).json({ ok: true, ...created });
+  res.status(201).json({
+    ok: true,
+    ...created,
+    tracking_url: trackingUrl(req, created.warranty_folio),
+  });
+});
+
+app.post('/api/admin/omnichannel/intake', (req, res) => {
+  const channel = String(req.body.channel || 'whatsapp');
+  const created = createOmnichannelLead({
+    channel,
+    name: req.body.name,
+    phone: req.body.phone,
+    message: req.body.message || req.body.problem_text,
+    address: req.body.address,
+    lat: req.body.lat,
+    lng: req.body.lng,
+    zone: req.body.zone,
+    payload: { manual: true, ...(req.body || {}) },
+  });
+  res.status(201).json({
+    ok: true,
+    ...created,
+    tracking_url: trackingUrl(req, created.warranty_folio),
+    lead: leadPublicView(req, db.prepare('SELECT * FROM omnichannel_leads WHERE id = ?').get(created.lead_id)),
+  });
+});
+
+app.post('/api/admin/leads/:id/convert', (req, res) => {
+  const lead = db.prepare('SELECT * FROM omnichannel_leads WHERE id = ?').get(req.params.id);
+  if (!lead) return httpError(res, 404, 'Lead no encontrado');
+  try {
+    const result = convertLeadToRadar(req, lead, req.body || {});
+    const job = serializeJob(result.job, { role: 'admin' });
+    res.json({
+      ok: true,
+      already: result.already,
+      lead: leadPublicView(req, lead),
+      job,
+      tracking_url: trackingUrl(req, result.job.warranty_folio),
+      warranty_folio: result.job.warranty_folio,
+    });
+  } catch (error) {
+    httpError(res, error.status || 400, error.message);
+  }
+});
+
+app.post('/api/admin/orders', (req, res) => {
+  try {
+    const created = createOmnichannelLead({
+      channel: req.body.channel || 'phone',
+      name: req.body.name,
+      phone: req.body.phone,
+      message: req.body.message || req.body.problem_text,
+      address: req.body.address,
+      lat: req.body.lat,
+      lng: req.body.lng,
+      zone: req.body.zone,
+      payload: { manual_order: true, ...(req.body || {}) },
+    });
+    const lead = db.prepare('SELECT * FROM omnichannel_leads WHERE id = ?').get(created.lead_id);
+    const result = convertLeadToRadar(req, lead, req.body || {});
+    res.status(201).json({
+      ok: true,
+      lead_id: created.lead_id,
+      job: serializeJob(result.job, { role: 'admin' }),
+      warranty_folio: result.job.warranty_folio,
+      tracking_url: trackingUrl(req, result.job.warranty_folio),
+    });
+  } catch (error) {
+    httpError(res, error.status || 400, error.message);
+  }
+});
+
+app.post('/api/admin/jobs/:id/mark-paid', (req, res) => {
+  try {
+    const job = markPilotCollected(req.params.id);
+    res.json(serializeJob(job, { role: 'admin' }));
+  } catch (error) {
+    httpError(res, error.status || 400, error.message);
+  }
 });
 
 app.use('/api', (_req, res) => {
