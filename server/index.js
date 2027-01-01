@@ -69,6 +69,15 @@ import {
   newAccessToken,
   tokensMatch,
 } from './security.js';
+import { LEGAL_VERSION, isLegalAccepted, legalAcceptanceError, legalStamp } from './legal.js';
+import {
+  handleWhatsappTurn,
+  handleWhatsappWebhook,
+  notifyWhatsappJobUpdate,
+  getWhatsappSessionView,
+  listWhatsappTranscript,
+  whatsappCloudConfigured,
+} from './whatsapp.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -88,7 +97,7 @@ const CANCELLABLE_STATUSES = new Set([
   'awaiting_change_order',
 ]);
 const RADAR_PAYMENT_STATUSES = new Set(['held', 'pending_on_site']);
-const PILOT_PAYMENT_MODES = new Set(['pilot_cash', 'pilot_transfer']);
+const PILOT_PAYMENT_MODES = new Set(['pilot_cash', 'pilot_transfer', 'cash_or_transfer']);
 const ZONE_COORDS = {
   Zibatá: { lat: 20.6695, lng: -100.3408 },
   'El Refugio': { lat: 20.6548, lng: -100.3612 },
@@ -502,6 +511,7 @@ function paymentLabel(job) {
   if (!job) return 'Sin pago';
   if (job.payment_mode === 'pilot_cash') return 'Efectivo al finalizar';
   if (job.payment_mode === 'pilot_transfer') return 'Transferencia piloto';
+  if (job.payment_mode === 'cash_or_transfer') return 'Transferencia / Efectivo al finalizar';
   if (job.payment_mode === 'stripe') return 'Tarjeta';
   if (job.payment_mode === 'demo') return 'Pagado / Demo';
   if (job.payment_status === 'pending_on_site') return 'Pago en sitio / Transferencia piloto';
@@ -578,6 +588,9 @@ function resolvePaymentChoice(rawMode) {
   }
   if (mode === 'pilot_transfer' || mode === 'transfer' || mode === 'transferencia') {
     return { paymentMode: 'pilot_transfer', paymentStatus: 'pending_on_site' };
+  }
+  if (mode === 'cash_or_transfer' || mode === 'efectivo_o_transferencia') {
+    return { paymentMode: 'cash_or_transfer', paymentStatus: 'pending_on_site' };
   }
   const error = new Error('Elige un método de pago válido.');
   error.status = 400;
@@ -810,6 +823,8 @@ function serializeJob(job, viewer = {}) {
     dispute_status: job.dispute_status,
     cancelled_at: job.cancelled_at,
     cancel_reason: job.cancel_reason,
+    legal_accepted_at: job.legal_accepted_at || null,
+    legal_version: job.legal_version || null,
     channel: job.channel,
     eta_minutes: job.eta_minutes,
     created_at: job.created_at,
@@ -1179,7 +1194,19 @@ app.get('/api/bootstrap', (_req, res) => {
     services: listServices({ activeOnly: true }),
     plumbers,
     map_center: MAP_CENTER,
+    legal_version: LEGAL_VERSION,
   }));
+});
+
+app.get('/api/legal', (_req, res) => {
+  res.json({
+    version: LEGAL_VERSION,
+    pages: {
+      terminos: '/terminos',
+      privacidad: '/privacidad',
+      garantia: '/garantia',
+    },
+  });
 });
 
 app.get('/api/services', (_req, res) => {
@@ -1408,17 +1435,24 @@ app.post('/api/jobs/book', upload.single('photo'), (req, res) => {
   const address = String(req.body.address || '').trim();
   if (address.length < 5) return httpError(res, 400, 'Escribe la calle, número o colonia.');
   if (!req.file) return httpError(res, 400, 'Sube una foto del problema.');
+  if (!isLegalAccepted(req.body.legal_accepted)) return httpError(res, 400, legalAcceptanceError('customer'));
 
   const zone = String(req.body.zone || '').trim();
   const coords = coordsForZone(zone, req.body.lat, req.body.lng);
   const customer = upsertCustomer({ name, phone });
+  const stamp = legalStamp();
+  db.prepare('UPDATE customers SET legal_accepted_at = ?, legal_version = ? WHERE id = ?').run(
+    stamp.legal_accepted_at,
+    stamp.legal_version,
+    customer.id
+  );
   issueCustomerSession(res, customer.id);
 
   const id = uid('job');
   db.prepare(
     `INSERT INTO jobs (
-      id, customer_id, status, lat, lng, address, address_refs, zone, problem_text, channel, created_at, payment_status, warranty_folio
-    ) VALUES (?, ?, 'quoted', ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?)`
+      id, customer_id, status, lat, lng, address, address_refs, zone, problem_text, channel, created_at, payment_status, warranty_folio, legal_accepted_at, legal_version
+    ) VALUES (?, ?, 'quoted', ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?)`
   ).run(
     id,
     customer.id,
@@ -1430,7 +1464,9 @@ app.post('/api/jobs/book', upload.single('photo'), (req, res) => {
     problem,
     req.body.channel || 'web',
     nowIso(),
-    uniqueWarrantyFolio()
+    uniqueWarrantyFolio(),
+    stamp.legal_accepted_at,
+    stamp.legal_version
   );
   addPhoto(id, 'problem', `/uploads/${req.file.filename}`);
   applyCatalogQuote(id, { service, problemText: problem });
@@ -1549,7 +1585,11 @@ app.post('/api/jobs/:id/accept', (req, res) => {
     'system',
     `${plumber.name} aceptó el servicio. El chat ya está abierto. Los teléfonos no se comparten.`
   );
-  res.json(serializeJob(getJob(job.id), { role: 'plumber' }));
+  const acceptedJob = getJob(job.id);
+  notifyWhatsappJobUpdate(acceptedJob, 'accepted').catch((error) => {
+    console.error('No se pudo avisar por WhatsApp la aceptación', error);
+  });
+  res.json(serializeJob(acceptedJob, { role: 'plumber' }));
 });
 
 app.post('/api/jobs/:id/status', upload.single('photo'), (req, res) => {
@@ -1584,7 +1624,11 @@ app.post('/api/jobs/:id/status', upload.single('photo'), (req, res) => {
     const labels = { en_route: 'El plomero va en camino.', on_site: 'El plomero ya llegó al domicilio.' };
     addMessage(job.id, 'system', labels[next] || `Estado: ${next}`);
   }
-  res.json(serializeJob(getJob(job.id), { role: 'plumber' }));
+  const updatedJob = getJob(job.id);
+  notifyWhatsappJobUpdate(updatedJob, next).catch((error) => {
+    console.error('No se pudo avisar por WhatsApp el cambio de estado', error);
+  });
+  res.json(serializeJob(updatedJob, { role: 'plumber' }));
 });
 
 app.post('/api/jobs/:id/change-orders', upload.single('photo'), (req, res) => {
@@ -1864,14 +1908,16 @@ app.post('/api/plumber/register', uploadPlumberDocs.fields([{ name: 'photo', max
   if (findPlumberByPhone(phone)) return httpError(res, 409, 'Ese teléfono ya está registrado. Entra con tu PIN.');
   if (clabe.length !== 18) return httpError(res, 400, 'La CLABE debe tener 18 dígitos.');
   if (!req.files?.ine?.[0]) return httpError(res, 400, 'Sube foto de tu INE.');
+  if (!isLegalAccepted(req.body.legal_accepted)) return httpError(res, 400, legalAcceptanceError('plumber'));
+  const stamp = legalStamp();
   const id = uid('pl');
   const lat = Number(req.body.lat || MAP_CENTER.lat);
   const lng = Number(req.body.lng || MAP_CENTER.lng);
   db.prepare(
     `INSERT INTO plumbers (
       id, name, phone, photo_url, ine_url, clabe, lat, lng, zone, radius_km, verification, online,
-      rating_avg, rating_count, jobs_completed, priority_score, bio, pin_hash, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, 5, 0, 0, 70, ?, ?, ?)`
+      rating_avg, rating_count, jobs_completed, priority_score, bio, pin_hash, created_at, legal_accepted_at, legal_version
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, 5, 0, 0, 70, ?, ?, ?, ?, ?)`
   ).run(
     id,
     name,
@@ -1885,7 +1931,9 @@ app.post('/api/plumber/register', uploadPlumberDocs.fields([{ name: 'photo', max
     Number(req.body.radius_km || 10),
     req.body.bio || '',
     hashPin(pin),
-    nowIso()
+    nowIso(),
+    stamp.legal_accepted_at,
+    stamp.legal_version
   );
   const plumber = getPlumber(id);
   const session = createSession({ role: 'plumber', plumberId: id });
@@ -2298,45 +2346,23 @@ app.get('/api/webhooks/whatsapp', (req, res) => {
   const mode = req.query['hub.mode'];
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
-  const expected = process.env.WHATSAPP_VERIFY_TOKEN || 'repara24-piloto';
-  if (mode === 'subscribe' && token === expected) {
+  const expected = process.env.WHATSAPP_VERIFY_TOKEN || (process.env.NODE_ENV === 'production' ? '' : 'repara24-piloto');
+  if (mode === 'subscribe' && expected && token === expected) {
     return res.status(200).send(challenge);
   }
   return res.status(403).send('Token de verificación inválido');
 });
 
-app.post('/api/webhooks/whatsapp', (req, res) => {
+app.post('/api/webhooks/whatsapp', async (req, res) => {
   const signature = assertWhatsappSignature(req);
   if (!signature.ok) return httpError(res, signature.status || 401, signature.error);
-  const body = req.body || {};
-  let from = body.From || body.from || null;
-  let text = body.Body || body.body || body.message || null;
-  let name = body.ProfileName || body.name || null;
-
-  const metaMessage = body?.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
-  const metaContact = body?.entry?.[0]?.changes?.[0]?.value?.contacts?.[0];
-  if (metaMessage) {
-    from = metaMessage.from;
-    text = metaMessage.text?.body || metaMessage.button?.text || 'Mensaje de WhatsApp';
-    name = metaContact?.profile?.name || name;
+  try {
+    const result = await handleWhatsappWebhook(req.body || {}, { baseUrl: publicBase(req) });
+    res.json(result);
+  } catch (error) {
+    console.error('No se pudo procesar el webhook de WhatsApp', error);
+    httpError(res, 500, 'No se pudo procesar el mensaje de WhatsApp.');
   }
-
-  if (!text && body?.object === 'whatsapp_business_account') {
-    return res.json({ ok: true, ignored: true });
-  }
-
-  const created = createOmnichannelLead({
-    channel: 'whatsapp',
-    name,
-    phone: from,
-    message: text || 'Mensaje de WhatsApp sin texto',
-    payload: body,
-  });
-  res.json({
-    ok: true,
-    ...created,
-    tracking_url: trackingUrl(req, created.warranty_folio),
-  });
 });
 
 app.get('/api/admin/omnichannel', (req, res) => {
@@ -2349,11 +2375,51 @@ app.get('/api/admin/omnichannel', (req, res) => {
       stripe: `${base}/api/webhooks/stripe`,
     },
     verify_token: process.env.WHATSAPP_VERIFY_TOKEN || 'repara24-piloto',
+    whatsapp_bot: {
+      cloud_configured: whatsappCloudConfigured(),
+      demo_mode: !whatsappCloudConfigured(),
+    },
     webhook_secrets: {
       whatsapp_configured: Boolean(String(process.env.WHATSAPP_APP_SECRET || '').trim()),
       omnichannel_configured: Boolean(String(process.env.OMNICHANNEL_WEBHOOK_SECRET || '').trim()),
     },
     leads: leads.map((lead) => leadPublicView(req, lead)),
+  });
+});
+
+app.post('/api/admin/whatsapp-simulator', async (req, res) => {
+  const phone = normalizePhone(req.body?.phone || '4425550101');
+  if (!isMexicanPhone(phone)) return httpError(res, 400, 'Escribe un teléfono mexicano a 10 dígitos.');
+  try {
+    const result = await handleWhatsappTurn({
+      phone,
+      waId: req.body?.wa_id || `52${phone}`,
+      name: req.body?.name || 'Cliente simulador',
+      text: req.body?.text || req.body?.message || '',
+      hasImage: Boolean(req.body?.has_image || req.body?.photo),
+      photoBuffer: req.body?.photo_base64 ? Buffer.from(String(req.body.photo_base64), 'base64') : null,
+      baseUrl: publicBase(req),
+    });
+    const job = result.job_id ? serializeJob(getJob(result.job_id), { role: 'admin' }) : null;
+    res.json({
+      ok: true,
+      ...result,
+      job,
+      session: getWhatsappSessionView(phone),
+      transcript: listWhatsappTranscript(phone),
+    });
+  } catch (error) {
+    httpError(res, error.status || 400, error.message);
+  }
+});
+
+app.get('/api/admin/whatsapp-simulator', (req, res) => {
+  const phone = normalizePhone(req.query.phone || '4425550101');
+  res.json({
+    ok: true,
+    session: getWhatsappSessionView(phone),
+    transcript: isMexicanPhone(phone) ? listWhatsappTranscript(phone) : [],
+    cloud_configured: whatsappCloudConfigured(),
   });
 });
 

@@ -420,18 +420,75 @@ assert(deletedJob.ok, 'El admin debe poder eliminar un servicio individual');
 const deletedGone = await reqRaw(`/api/jobs/${deleteTarget.id}?role=admin`, { roles: ['admin'] });
 assert(deletedGone.status === 404, 'El servicio eliminado ya no debe existir');
 
-const lead = await req('/api/webhooks/whatsapp', {
+const waVerify = await reqRaw('/api/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=repara24-piloto&hub.challenge=reto-e2e', { anonymous: true });
+assert(waVerify.ok, 'La verificación GET de WhatsApp debe aceptar el token');
+assert((await waVerify.text()) === 'reto-e2e', 'La verificación GET debe devolver hub.challenge');
+const waVerifyBad = await reqRaw('/api/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=token-falso&hub.challenge=reto-e2e', { anonymous: true });
+assert(waVerifyBad.status === 403, 'Un token de verificación inválido debe devolver 403');
+
+const legalPages = ['/terminos', '/privacidad', '/garantia'];
+for (const page of legalPages) {
+  const legalHtml = await reqRaw(page, { anonymous: true });
+  assert(legalHtml.ok, `${page} debe responder`);
+  const html = await legalHtml.text();
+  assert(html.includes('Repara24') || html.includes('root'), `${page} debe servir la app`);
+}
+
+const simDenied = await reqRaw('/api/admin/whatsapp-simulator', {
   method: 'POST',
   anonymous: true,
   headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({
-    object: 'whatsapp_business_account',
-    entry: [{ changes: [{ value: { contacts: [{ profile: { name: 'Laura Méndez' } }], messages: [{ from: '524425550101', text: { body: 'Hay una fuga bajo el lavabo' } }] } }] }],
-  }),
+  body: JSON.stringify({ phone: '4425550166', text: 'hola' }),
 });
-assert(lead.job_id, 'WhatsApp debe crear un lead en la cola');
-assert(String(lead.warranty_folio || '').startsWith('R24-GAR-'), 'El lead de WhatsApp debe nacer con folio');
-assert(String(lead.tracking_url || '').includes(`folio=${lead.warranty_folio}`), 'El lead debe traer URL de seguimiento con folio');
+assert(simDenied.status === 401, 'El simulador de WhatsApp debe exigir sesión de operador');
+
+async function sim(text, extra = {}) {
+  return req('/api/admin/whatsapp-simulator', {
+    method: 'POST',
+    roles: ['admin'],
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ phone: '4425550166', text, ...extra }),
+  });
+}
+
+const greet = await sim('hola');
+assert(/12|Destapar|precio/i.test(greet.reply), 'El bot debe saludar y listar servicios');
+const matched = await sim('se tapó mi lavabo');
+assert(/lavabo|tarja/i.test(matched.reply), 'El bot debe sugerir el servicio por texto libre');
+await sim('El lavabo de la cocina no drena y huele mal.');
+await sim('Circuito Universidades 120, Zibatá');
+const summary = await sim('Laura Bot');
+assert(/SI/.test(summary.reply) && /terminos/.test(summary.reply), 'El resumen debe pedir SI y mostrar las ligas legales');
+const confirmed = await sim('SI');
+assert(confirmed.job_id, 'Al confirmar SI el bot debe crear un pedido real');
+assert(String(confirmed.warranty_folio || '').startsWith('R24-GAR-'), 'El bot debe devolver un folio real');
+assert(String(confirmed.tracking_url || '').includes(`folio=${confirmed.warranty_folio}`), 'El bot debe devolver la URL de seguimiento');
+assert(confirmed.job.status === 'paid_searching', 'El pedido de WhatsApp debe salir al radar');
+assert(confirmed.job.payment_status === 'pending_on_site', 'El pedido de WhatsApp debe quedar listo para cobro piloto');
+assert(confirmed.job.legal_accepted_at, 'Confirmar por WhatsApp debe guardar la aceptación legal');
+const liveAdmin = await req('/api/admin/overview', { roles: ['admin'] });
+assert(liveAdmin.jobs.some((job) => job.id === confirmed.job_id), 'El pedido del bot debe verse en Pedidos en vivo');
+
+const plumberDeniedRegister = new FormData();
+plumberDeniedRegister.append('name', 'Plomero Legal');
+plumberDeniedRegister.append('phone', '4428001999');
+plumberDeniedRegister.append('pin', '4321');
+plumberDeniedRegister.append('clabe', '012180001234567899');
+plumberDeniedRegister.append('ine', jpegBlob(), 'ine.jpg');
+const registerDenied = await reqRaw('/api/plumber/register', { method: 'POST', anonymous: true, body: plumberDeniedRegister });
+assert(registerDenied.status === 400, 'El registro de plomero sin aceptación legal debe rechazarse');
+plumberDeniedRegister.append('legal_accepted', 'true');
+const registered = await req('/api/plumber/register', { method: 'POST', roles: [], body: plumberDeniedRegister });
+assert(registered.legal_accepted_at, 'El plomero debe guardar la fecha de aceptación legal');
+assert(registered.legal_version, 'El plomero debe guardar la versión legal aceptada');
+await req(`/api/admin/plumbers/${registered.id}`, { method: 'DELETE', roles: ['admin'] });
+cookies.plumber = '';
+await req('/api/plumbers/login', {
+  method: 'POST',
+  roles: ['plumber'],
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ phone: '4428001001', pin: '1234' }),
+});
 
 const omni = await req('/api/intake/omnichannel', {
   method: 'POST',
@@ -452,12 +509,18 @@ const waLookup = await req('/api/customer/lookup', {
   method: 'POST',
   roles: [],
   headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({ folio: lead.warranty_folio, phone: '4425550101' }),
+  body: JSON.stringify({ folio: confirmed.warranty_folio, phone: '4425550166' }),
 });
-assert(waLookup.job.id === lead.job_id, 'El cliente debe seguir un lead omnicanal con folio + teléfono');
+assert(waLookup.job.id === confirmed.job_id, 'El cliente debe seguir un pedido de WhatsApp con folio + teléfono');
 
-const convertLead = (await req('/api/admin/omnichannel', { roles: ['admin'] })).leads.find((item) => item.job_id === lead.job_id);
-assert(convertLead, 'El lead de WhatsApp debe seguir en admin para convertirlo');
+const convertSource = await req('/api/intake/omnichannel', {
+  method: 'POST',
+  anonymous: true,
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ channel: 'email', name: 'Mario Convertir', phone: '4425550188', message: 'Hay una fuga bajo el lavabo' }),
+});
+const convertLead = (await req('/api/admin/omnichannel', { roles: ['admin'] })).leads.find((item) => item.job_id === convertSource.job_id);
+assert(convertLead, 'El lead omnicanal debe seguir en admin para convertirlo');
 const converted = await req(`/api/admin/leads/${convertLead.id}/convert`, {
   method: 'POST',
   roles: ['admin'],
@@ -465,7 +528,7 @@ const converted = await req(`/api/admin/leads/${convertLead.id}/convert`, {
   body: JSON.stringify({
     service_id: 'svc_fuga',
     payment_mode: 'pilot_transfer',
-    phone: '4425550101',
+    phone: '4425550188',
     address: 'Circuito Universidades 77, Zibatá',
     zone: 'Zibatá',
   }),
@@ -484,6 +547,16 @@ await req('/api/plumber/pl_carlos/online', {
 });
 const radarAfterConvert = await req('/api/plumber/radar', { roles: ['plumber'] });
 assert(radarAfterConvert.open_jobs.some((job) => job.id === converted.job.id), 'El pedido convertido debe aparecer en el radar');
+assert(radarAfterConvert.open_jobs.some((job) => job.id === confirmed.job_id), 'El pedido del bot de WhatsApp debe aparecer en el radar');
+const acceptedBot = await req(`/api/jobs/${confirmed.job_id}/accept`, {
+  method: 'POST',
+  roles: ['plumber'],
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ plumber_id: 'pl_carlos' }),
+});
+assert(acceptedBot.status === 'accepted', 'El plomero debe poder aceptar un pedido creado por el bot');
+const estado = await sim('estado');
+assert(/acept/i.test(estado.reply) || /Folio/.test(estado.reply), 'El comando estado debe devolver el estatus en vivo');
 const acceptedConverted = await req(`/api/jobs/${converted.job.id}/accept`, {
   method: 'POST',
   roles: ['plumber'],
@@ -519,10 +592,15 @@ bookForm.append('address', 'Paseo de la República 55, Zibatá');
 bookForm.append('customer_name', 'Cliente Uber');
 bookForm.append('customer_phone', '4425550144');
 bookForm.append('payment_mode', 'pilot_cash');
+const bookedWithoutLegal = await reqRaw('/api/jobs/book', { method: 'POST', anonymous: true, body: bookForm });
+assert(bookedWithoutLegal.status === 400, 'Pedir un plomero sin aceptar los textos legales debe rechazarse');
+bookForm.append('legal_accepted', 'true');
 const booked = await req('/api/jobs/book', { method: 'POST', roles: [], body: bookForm });
 assert(booked.status === 'paid_searching', 'El pedido en 3 pasos con efectivo debe salir al radar');
 assert(booked.payment_status === 'pending_on_site', 'El efectivo piloto debe quedar pendiente de cobro');
 assert(booked.warranty_folio, 'El pedido rápido debe generar folio al instante');
+assert(booked.legal_accepted_at, 'El pedido debe guardar la fecha de aceptación legal');
+assert(booked.legal_version, 'El pedido debe guardar la versión legal aceptada');
 const live = await req(`/api/jobs/${booked.id}/live?role=customer`, { roles: ['customer'] });
 assert(live.live === true && live.job.id === booked.id, 'El seguimiento en vivo debe devolver el pedido actual');
 
@@ -603,7 +681,7 @@ try {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ message: 'spam' }),
   });
-  assert([401, 403].includes(unsignedWa.status), 'En producción un webhook de WhatsApp sin secreto debe rechazarse');
+  assert(unsignedWa.status === 403, 'En producción un webhook de WhatsApp sin secreto debe rechazarse con 403');
   const unsignedWaBody = await unsignedWa.json();
   assert(/WHATSAPP_APP_SECRET|firma/i.test(unsignedWaBody.error || ''), 'El rechazo de WhatsApp debe explicar el secreto faltante');
   const unsignedOmni = await fetch(`${prodUrl}/api/intake/omnichannel`, {
@@ -743,4 +821,4 @@ const resetDenied = await reqRaw('/api/admin/reset-seed', {
 });
 assert(resetDenied.status === 400, 'Restaurar datos de prueba debe exigir confirmación explícita');
 
-console.log('E2E OK', { job: created.id, folio: released.warranty_folio, whatsapp: lead.job_id, other: otherCustomer.id });
+console.log('E2E OK', { job: created.id, folio: released.warranty_folio, whatsapp: confirmed.job_id, other: otherCustomer.id });

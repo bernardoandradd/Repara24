@@ -84,6 +84,7 @@ export const PAYMENT_LABEL = {
   stripe: 'Tarjeta',
   pilot_cash: 'Efectivo al finalizar',
   pilot_transfer: 'Transferencia piloto',
+  cash_or_transfer: 'Transferencia / Efectivo al finalizar',
 };
 
 export const TRACK_STEPS = [
