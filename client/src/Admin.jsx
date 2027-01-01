@@ -1,22 +1,32 @@
 import { useEffect, useState } from 'react';
-import { api, mxn, STATUS_LABEL } from './api.js';
-import MapView from './MapView.jsx';
+import { api, jobShareText, mxn, PAYMENT_LABEL, STATUS_LABEL, trackingUrl, whatsappShareUrl } from './api.js';
 import { LoadingState, useToast } from './Toast.jsx';
 
 const TABS = [
-  ['ops', 'Operación'],
-  ['catalog', 'Catálogo'],
+  ['live', 'Pedidos en vivo'],
+  ['leads', 'Leads omnicanal'],
   ['plumbers', 'Plomeros'],
-  ['fees', 'Comisiones'],
-  ['spei', 'SPEI'],
-  ['omni', 'Omnicanal'],
+  ['pay', 'Pagos y Respaldo'],
 ];
+
+const EMPTY_ORDER = {
+  channel: 'whatsapp',
+  name: '',
+  phone: '',
+  address: '',
+  zone: 'Zibatá',
+  message: '',
+  service_id: 'svc_wc',
+  custom_name: '',
+  custom_price_mxn: '',
+  payment_mode: 'pilot_transfer',
+};
 
 export default function Admin({ boot, onReset }) {
   const toast = useToast();
   const [session, setSession] = useState(null);
   const [password, setPassword] = useState('');
-  const [tab, setTab] = useState('ops');
+  const [tab, setTab] = useState('live');
   const [data, setData] = useState(null);
   const [omni, setOmni] = useState(null);
   const [error, setError] = useState('');
@@ -26,6 +36,10 @@ export default function Admin({ boot, onReset }) {
   const [speiRef, setSpeiRef] = useState({});
   const [resetConfirm, setResetConfirm] = useState('');
   const [pendingDelete, setPendingDelete] = useState(null);
+  const [manual, setManual] = useState(EMPTY_ORDER);
+  const [convert, setConvert] = useState({});
+  const [lastCreated, setLastCreated] = useState(null);
+  const [showCatalog, setShowCatalog] = useState(false);
 
   async function loadSession() {
     const next = await api('/api/admin/session');
@@ -116,16 +130,30 @@ export default function Admin({ boot, onReset }) {
     setNotice('');
     setBusy(true);
     try {
-      await action();
+      const result = await action();
       await load();
       setNotice(ok);
       toast.success(ok);
+      return result;
     } catch (err) {
       setError(err.message);
       toast.error(err.message);
+      return null;
     } finally {
       setBusy(false);
     }
+  }
+
+  function convertState(lead) {
+    return convert[lead.id] || {
+      service_id: data?.services?.find((service) => service.active)?.id || 'svc_diagnostico',
+      custom_name: '',
+      custom_price_mxn: '',
+      payment_mode: 'pilot_transfer',
+      phone: lead.customer_phone || '',
+      address: lead.address || '',
+      zone: lead.zone || 'Zibatá',
+    };
   }
 
   if (!session) {
@@ -137,8 +165,8 @@ export default function Admin({ boot, onReset }) {
       <main className="page">
         <section className="login-card card stack">
           <p className="eyebrow">Operador del piloto</p>
-          <h1 className="display">Panel Repara24</h1>
-          <p className="muted">Entra con la contraseña de operador para ver comisiones, verificación, SPEI y respaldos.</p>
+          <h1 className="display">Centro de operación</h1>
+          <p className="muted">Entra con la contraseña de operador para despachar pedidos, leads y pagos.</p>
           {session.login_error ? <p className="error">{session.login_error}</p> : null}
           {session.using_dev_default ? <p className="small muted">En desarrollo puedes usar la contraseña local del README.</p> : null}
           <form className="stack" onSubmit={login}>
@@ -155,21 +183,20 @@ export default function Admin({ boot, onReset }) {
 
   if (!data) return <main className="page"><LoadingState label="Cargando panel…" /></main>;
 
-  const origin = window.location.origin;
-  const curlOmni = `curl -X POST ${origin}/api/intake/omnichannel \\\n  -H "Content-Type: application/json" \\\n  -d '{"channel":"whatsapp","name":"Laura Méndez","phone":"4425550101","message":"Se tapó el lavabo en Zibatá"}'`;
-  const curlWa = `curl -X POST ${origin}/api/webhooks/whatsapp \\\n  -H "Content-Type: application/json" \\\n  -d '{"object":"whatsapp_business_account","entry":[{"changes":[{"value":{"contacts":[{"profile":{"name":"Laura Méndez"}}],"messages":[{"from":"524425550101","text":{"body":"Hay una fuga bajo el lavabo"}}]}}]}]}'`;
+  const liveJobs = data.jobs.filter((job) => !['released', 'cancelled', 'lead'].includes(job.status));
 
   return (
-    <main className="page">
+    <main className="page uber-page">
       <div className="spread">
         <div>
           <p className="eyebrow">Operador del piloto</p>
-          <h1 className="display">Panel Repara24</h1>
+          <h1 className="display">Centro Repara24</h1>
         </div>
         <button className="btn ghost" onClick={logout}>Salir</button>
       </div>
-      <div className="row" style={{ marginTop: 12 }}>
-        <button className="btn secondary" disabled={busy} onClick={downloadBackup}>Descargar respaldo</button>
+      <div className="grid-2" style={{ marginTop: 12 }}>
+        <article className="card"><p className="eyebrow">En radar</p><div className="price">{data.stats.open_jobs}</div></article>
+        <article className="card"><p className="eyebrow">Leads</p><div className="price">{data.stats.open_leads || 0}</div></article>
       </div>
       <div className="tabs">
         {TABS.map(([id, label]) => (
@@ -180,30 +207,26 @@ export default function Admin({ boot, onReset }) {
       {error ? <p className="error">{error}</p> : null}
       {notice ? <p className="ok">{notice}</p> : null}
 
-      {tab === 'ops' && (
+      {tab === 'live' && (
         <div className="stack">
-          <div className="grid-2">
-            <article className="card"><p className="eyebrow">Abiertos</p><div className="price">{data.stats.open_jobs}</div></article>
-            <article className="card"><p className="eyebrow">En curso</p><div className="price">{data.stats.active_jobs}</div></article>
-            <article className="card"><p className="eyebrow">Disputas</p><div className="price">{data.stats.disputes}</div></article>
-            <article className="card"><p className="eyebrow">Por verificar</p><div className="price">{data.stats.pending_plumbers}</div></article>
-          </div>
-          <MapView
-            height={280}
-            markers={data.jobs.filter((job) => job.lat && !['released', 'cancelled', 'lead'].includes(job.status)).map((job) => ({
-              id: job.id, lat: job.lat, lng: job.lng,
-            }))}
-          />
-          {data.jobs.map((job) => (
+          {liveJobs.length === 0 ? <p className="muted">No hay pedidos en vivo ahora.</p> : null}
+          {liveJobs.map((job) => (
             <article key={job.id} className="card stack">
               <div className="spread">
                 <strong>{job.service_name || job.problem_text}</strong>
                 <span className="badge navy">{STATUS_LABEL[job.status] || job.status}</span>
               </div>
               <p className="small muted">{job.customer?.name} · {job.zone} · {job.plumber?.name || 'Sin plomero'} · {job.total_mxn ? mxn(job.total_mxn) : 'Sin cobro'}</p>
-              {job.warranty_folio ? <p className="small">Garantía {job.warranty_folio}</p> : null}
+              {job.warranty_folio ? <p className="small">Folio {job.warranty_folio}</p> : null}
               {job.customer?.phone ? <p className="small">Tel. {job.customer.phone}</p> : null}
               {job.address ? <p className="small muted">{job.address}</p> : null}
+              <p className="small">{PAYMENT_LABEL[job.payment_mode] || job.payment_label}</p>
+              {job.warranty_folio ? (
+                <div className="row">
+                  <button className="btn ghost" onClick={() => navigator.clipboard.writeText(trackingUrl(job.warranty_folio)).then(() => toast.success('Enlace copiado.'))}>Copiar seguimiento</button>
+                  <a className="btn" href={whatsappShareUrl(jobShareText(job))} target="_blank" rel="noreferrer">WhatsApp</a>
+                </div>
+              ) : null}
               {job.dispute_status === 'open' ? (
                 <div className="stack">
                   <p>{job.dispute_reason}</p>
@@ -221,30 +244,153 @@ export default function Admin({ boot, onReset }) {
               </div>
             </article>
           ))}
-          <section className="card stack danger-zone">
-            <h2>Restaurar datos de prueba</h2>
-            <p className="small muted">Esto borra servicios, plomeros y leads actuales y vuelve a cargar el piloto. Escribe RESTAURAR para confirmar.</p>
-            <input value={resetConfirm} onChange={(e) => setResetConfirm(e.target.value)} placeholder="Escribe RESTAURAR" />
-            <button
-              className="btn danger"
-              disabled={busy || resetConfirm !== 'RESTAURAR'}
-              onClick={() => run(async () => {
-                await api('/api/admin/reset-seed', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirm: 'RESTAURAR' }) });
-                setResetConfirm('');
-                onReset?.();
-              }, 'Datos del piloto restaurados.')}
-            >
-              Restaurar datos de prueba
-            </button>
-          </section>
         </div>
       )}
 
-      {tab === 'catalog' && (
+      {tab === 'leads' && omni && (
         <div className="stack">
-          {data.services.map((service) => (
-            <ServiceEditor key={service.id} service={service} onSave={(payload) => run(() => api(`/api/admin/services/${service.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }), 'Catálogo actualizado.')} />
-          ))}
+          <section className="card stack">
+            <h2>Capturar pedido manual</h2>
+            <p className="small muted">Para llamadas, WhatsApp, Instagram o Facebook. Se genera folio, enlace de seguimiento y botón de WhatsApp.</p>
+            <label>Canal
+              <select value={manual.channel} onChange={(e) => setManual({ ...manual, channel: e.target.value })}>
+                <option value="whatsapp">WhatsApp</option>
+                <option value="instagram">Instagram</option>
+                <option value="facebook">Facebook</option>
+                <option value="phone">Teléfono</option>
+                <option value="web">Web</option>
+              </select>
+            </label>
+            <label>Nombre<input value={manual.name} onChange={(e) => setManual({ ...manual, name: e.target.value })} /></label>
+            <label>Teléfono a 10 dígitos<input value={manual.phone} onChange={(e) => setManual({ ...manual, phone: e.target.value })} inputMode="tel" /></label>
+            <label>Dirección<input value={manual.address} onChange={(e) => setManual({ ...manual, address: e.target.value })} /></label>
+            <label>Colonia<input value={manual.zone} onChange={(e) => setManual({ ...manual, zone: e.target.value })} /></label>
+            <label>Problema<textarea value={manual.message} onChange={(e) => setManual({ ...manual, message: e.target.value })} /></label>
+            <label>Servicio
+              <select value={manual.service_id} onChange={(e) => setManual({ ...manual, service_id: e.target.value })}>
+                {data.services.filter((service) => service.active).map((service) => (
+                  <option key={service.id} value={service.id}>{service.name} · {mxn(service.price_mxn)}</option>
+                ))}
+                <option value="">Cotización piloto</option>
+              </select>
+            </label>
+            {!manual.service_id ? (
+              <>
+                <label>Nombre de cotización<input value={manual.custom_name} onChange={(e) => setManual({ ...manual, custom_name: e.target.value })} /></label>
+                <label>Precio MXN<input type="number" value={manual.custom_price_mxn} onChange={(e) => setManual({ ...manual, custom_price_mxn: e.target.value })} /></label>
+              </>
+            ) : null}
+            <label>Pago
+              <select value={manual.payment_mode} onChange={(e) => setManual({ ...manual, payment_mode: e.target.value })}>
+                <option value="pilot_transfer">Pago en sitio / Transferencia piloto</option>
+                <option value="pilot_cash">Efectivo al finalizar</option>
+                <option value="demo">Pagado / Demo</option>
+              </select>
+            </label>
+            <button className="btn block xl" disabled={busy} onClick={() => run(async () => {
+              const created = await api('/api/admin/orders', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  ...manual,
+                  problem_text: manual.message,
+                  custom_price_mxn: manual.custom_price_mxn ? Number(manual.custom_price_mxn) : undefined,
+                }),
+              });
+              setLastCreated(created);
+              setManual(EMPTY_ORDER);
+            }, 'Pedido creado y enviado al radar.')}>Crear pedido y mandar al radar</button>
+            <button className="btn ghost block" disabled={busy} onClick={() => run(async () => {
+              const created = await api('/api/admin/omnichannel/intake', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(manual),
+              });
+              setLastCreated(created);
+            }, 'Lead capturado con folio.')}>Solo guardar lead</button>
+            <button className="btn ghost block" onClick={() => run(() => api('/api/admin/simulate-whatsapp', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }), 'Entrada de WhatsApp simulada.')}>Simular entrada por WhatsApp</button>
+          </section>
+
+          {lastCreated?.warranty_folio || lastCreated?.job?.warranty_folio ? (
+            <section className="card stack">
+              <h3>Listo para enviar al cliente</h3>
+              <p>Folio {lastCreated.warranty_folio || lastCreated.job.warranty_folio}</p>
+              <p className="small">{lastCreated.tracking_url}</p>
+              <a
+                className="btn block"
+                href={whatsappShareUrl(`Repara24 · Folio ${lastCreated.warranty_folio || lastCreated.job.warranty_folio}\nSigue tu pedido: ${lastCreated.tracking_url}`)}
+                target="_blank"
+                rel="noreferrer"
+              >
+                Enviar folio por WhatsApp
+              </a>
+            </section>
+          ) : null}
+
+          <section className="card stack">
+            <h2>Leads en vivo</h2>
+            {(omni.leads || []).map((lead) => {
+              const state = convertState(lead);
+              return (
+                <article key={lead.id} className="choice convert-card">
+                  <div className="spread"><strong>{lead.channel}</strong><span className="small muted">{new Date(lead.created_at).toLocaleString('es-MX')}</span></div>
+                  <div>{lead.name} · {lead.phone_masked}</div>
+                  <p className="small">{lead.message}</p>
+                  {lead.warranty_folio ? <p className="small">Folio {lead.warranty_folio}</p> : null}
+                  {lead.tracking_url ? <p className="small muted">{lead.tracking_url}</p> : null}
+                  {lead.converted ? <span className="badge ok">Ya está en radar o en curso</span> : (
+                    <div className="stack">
+                      <label>Servicio
+                        <select value={state.service_id} onChange={(e) => setConvert({ ...convert, [lead.id]: { ...state, service_id: e.target.value } })}>
+                          {data.services.filter((service) => service.active).map((service) => (
+                            <option key={service.id} value={service.id}>{service.name} · {mxn(service.price_mxn)}</option>
+                          ))}
+                          <option value="">Cotización piloto</option>
+                        </select>
+                      </label>
+                      {!state.service_id ? (
+                        <>
+                          <input placeholder="Nombre de cotización" value={state.custom_name} onChange={(e) => setConvert({ ...convert, [lead.id]: { ...state, custom_name: e.target.value } })} />
+                          <input placeholder="Precio MXN" type="number" value={state.custom_price_mxn} onChange={(e) => setConvert({ ...convert, [lead.id]: { ...state, custom_price_mxn: e.target.value } })} />
+                        </>
+                      ) : null}
+                      <select value={state.payment_mode} onChange={(e) => setConvert({ ...convert, [lead.id]: { ...state, payment_mode: e.target.value } })}>
+                        <option value="pilot_transfer">Pago en sitio / Transferencia piloto</option>
+                        <option value="pilot_cash">Efectivo al finalizar</option>
+                        <option value="demo">Pagado / Demo</option>
+                      </select>
+                      <input placeholder="Teléfono a 10 dígitos" value={state.phone} onChange={(e) => setConvert({ ...convert, [lead.id]: { ...state, phone: e.target.value } })} />
+                      <input placeholder="Dirección" value={state.address} onChange={(e) => setConvert({ ...convert, [lead.id]: { ...state, address: e.target.value } })} />
+                      <button
+                        className="btn block"
+                        disabled={busy}
+                        onClick={() => run(async () => {
+                          const result = await api(`/api/admin/leads/${lead.id}/convert`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                              ...state,
+                              custom_price_mxn: state.custom_price_mxn ? Number(state.custom_price_mxn) : undefined,
+                            }),
+                          });
+                          setLastCreated(result);
+                        }, 'Lead convertido y enviado al radar.')}
+                      >
+                        Convertir a pedido y mandar al radar
+                      </button>
+                    </div>
+                  )}
+                  {lead.tracking_url ? (
+                    <div className="row">
+                      <button className="btn ghost" onClick={() => navigator.clipboard.writeText(lead.tracking_url).then(() => toast.success('Enlace copiado.'))}>Copiar enlace</button>
+                      <a className="btn" href={whatsappShareUrl(`Repara24 · Folio ${lead.warranty_folio}\nSigue tu pedido: ${lead.tracking_url}`)} target="_blank" rel="noreferrer">WhatsApp</a>
+                    </div>
+                  ) : null}
+                  <button className="btn danger" onClick={() => setPendingDelete({ type: 'lead', id: lead.id, label: lead.name || lead.id })}>Eliminar lead</button>
+                </article>
+              );
+            })}
+          </section>
         </div>
       )}
 
@@ -271,70 +417,85 @@ export default function Admin({ boot, onReset }) {
         </div>
       )}
 
-      {tab === 'fees' && (
-        <section className="card stack">
-          <h2>Comisión de la plataforma</h2>
-          <p className="muted">Entre 8% y 15%. Puede ser plana o partida entre comisión al plomero y protección al cliente.</p>
-          <label>Modo
-            <select value={fees.fee_mode} onChange={(e) => setFees({ ...fees, fee_mode: e.target.value })}>
-              <option value="flat">Plana</option>
-              <option value="split">Partida</option>
-            </select>
-          </label>
-          {fees.fee_mode === 'flat' ? (
-            <label>Comisión total %<input type="number" min="8" max="15" value={fees.platform_fee_pct} onChange={(e) => setFees({ ...fees, platform_fee_pct: e.target.value })} /></label>
-          ) : (
-            <>
-              <label>Comisión al plomero %<input type="number" value={fees.plumber_commission_pct} onChange={(e) => setFees({ ...fees, plumber_commission_pct: e.target.value })} /></label>
-              <label>Protección al cliente %<input type="number" value={fees.customer_protection_pct} onChange={(e) => setFees({ ...fees, customer_protection_pct: e.target.value })} /></label>
-            </>
-          )}
-          <button className="btn" onClick={() => run(() => api('/api/admin/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fees) }), 'Comisiones guardadas.')}>Guardar comisiones</button>
-        </section>
-      )}
-
-      {tab === 'spei' && (
-        <div className="stack">
-          {data.payouts.map((payout) => (
-            <article key={payout.id} className="card stack">
-              <div className="spread">
-                <strong>{payout.plumber_name}</strong>
-                <span>{mxn(payout.amount_mxn)}</span>
-              </div>
-              <p className="small muted">CLABE {payout.clabe}</p>
-              {payout.status === 'paid' ? <p className="ok">Pagado · {payout.spei_reference}</p> : (
-                <>
-                  <input placeholder="Referencia SPEI" value={speiRef[payout.id] || ''} onChange={(e) => setSpeiRef({ ...speiRef, [payout.id]: e.target.value })} />
-                  <button className="btn" onClick={() => run(() => api(`/api/admin/payouts/${payout.id}/mark-paid`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ spei_reference: speiRef[payout.id] }) }), 'SPEI marcado como pagado.')}>Marcar SPEI pagado</button>
-                </>
-              )}
-            </article>
-          ))}
-        </div>
-      )}
-
-      {tab === 'omni' && omni && (
+      {tab === 'pay' && (
         <div className="stack">
           <section className="card stack">
-            <h2>Conexiones omnicanal</h2>
-            <p><strong>POST</strong> {omni.endpoints.omnichannel}</p>
-            <p><strong>GET/POST</strong> {omni.endpoints.whatsapp}</p>
-            <p className="small muted">Token de verificación de WhatsApp: {omni.verify_token}</p>
-            <pre className="copy">{curlOmni}</pre>
-            <pre className="copy">{curlWa}</pre>
-            <button className="btn" onClick={() => run(() => api('/api/admin/simulate-whatsapp', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }), 'Entrada de WhatsApp simulada.')}>Simular entrada por WhatsApp</button>
-          </section>
-          <section className="card stack">
-            <h2>Leads en vivo</h2>
-            {omni.leads.map((lead) => (
-              <article key={lead.id} className="choice">
-                <div className="spread"><strong>{lead.channel}</strong><span className="small muted">{new Date(lead.created_at).toLocaleString('es-MX')}</span></div>
-                <div>{lead.name} · {lead.phone_masked}</div>
-                <p className="small">{lead.message}</p>
-                <p className="small muted">Servicio {lead.job_id}</p>
-                <button className="btn danger" onClick={() => setPendingDelete({ type: 'lead', id: lead.id, label: lead.name || lead.id })}>Eliminar lead</button>
+            <h2>Cobros piloto pendientes</h2>
+            {(data.pending_pilot_jobs || []).length === 0 ? <p className="muted">No hay transferencias ni efectivo por confirmar.</p> : null}
+            {(data.pending_pilot_jobs || []).map((job) => (
+              <article key={job.id} className="choice">
+                <div className="spread">
+                  <strong>{job.service_name}</strong>
+                  <span>{mxn(job.total_mxn)}</span>
+                </div>
+                <p className="small muted">{job.customer?.name} · {PAYMENT_LABEL[job.payment_mode] || job.payment_label}</p>
+                <button className="btn" onClick={() => run(() => api(`/api/admin/jobs/${job.id}/mark-paid`, { method: 'POST' }), 'Cobro piloto marcado como pagado.')}>Marcar pagado</button>
               </article>
             ))}
+          </section>
+          <section className="stack">
+            <h2>SPEI a plomeros</h2>
+            {data.payouts.map((payout) => (
+              <article key={payout.id} className="card stack">
+                <div className="spread">
+                  <strong>{payout.plumber_name}</strong>
+                  <span>{mxn(payout.amount_mxn)}</span>
+                </div>
+                <p className="small muted">CLABE {payout.clabe}</p>
+                {payout.status === 'paid' ? <p className="ok">Pagado · {payout.spei_reference}</p> : (
+                  <>
+                    <input placeholder="Referencia SPEI" value={speiRef[payout.id] || ''} onChange={(e) => setSpeiRef({ ...speiRef, [payout.id]: e.target.value })} />
+                    <button className="btn" onClick={() => run(() => api(`/api/admin/payouts/${payout.id}/mark-paid`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ spei_reference: speiRef[payout.id] }) }), 'SPEI marcado como pagado.')}>Marcar SPEI pagado</button>
+                  </>
+                )}
+              </article>
+            ))}
+          </section>
+          <section className="card stack">
+            <h2>Respaldo</h2>
+            <button className="btn secondary" disabled={busy} onClick={downloadBackup}>Descargar respaldo SQLite</button>
+          </section>
+          <section className="card stack">
+            <button className="btn ghost" onClick={() => setShowCatalog((value) => !value)}>{showCatalog ? 'Ocultar catálogo y comisiones' : 'Catálogo y comisiones'}</button>
+            {showCatalog ? (
+              <>
+                {data.services.map((service) => (
+                  <ServiceEditor key={service.id} service={service} onSave={(payload) => run(() => api(`/api/admin/services/${service.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }), 'Catálogo actualizado.')} />
+                ))}
+                <h3>Comisión de la plataforma</h3>
+                <label>Modo
+                  <select value={fees.fee_mode} onChange={(e) => setFees({ ...fees, fee_mode: e.target.value })}>
+                    <option value="flat">Plana</option>
+                    <option value="split">Partida</option>
+                  </select>
+                </label>
+                {fees.fee_mode === 'flat' ? (
+                  <label>Comisión total %<input type="number" min="8" max="15" value={fees.platform_fee_pct} onChange={(e) => setFees({ ...fees, platform_fee_pct: e.target.value })} /></label>
+                ) : (
+                  <>
+                    <label>Comisión al plomero %<input type="number" value={fees.plumber_commission_pct} onChange={(e) => setFees({ ...fees, plumber_commission_pct: e.target.value })} /></label>
+                    <label>Protección al cliente %<input type="number" value={fees.customer_protection_pct} onChange={(e) => setFees({ ...fees, customer_protection_pct: e.target.value })} /></label>
+                  </>
+                )}
+                <button className="btn" onClick={() => run(() => api('/api/admin/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fees) }), 'Comisiones guardadas.')}>Guardar comisiones</button>
+              </>
+            ) : null}
+          </section>
+          <section className="card stack danger-zone">
+            <h2>Restaurar datos de prueba</h2>
+            <p className="small muted">Esto borra servicios, plomeros y leads actuales y vuelve a cargar el piloto. Escribe RESTAURAR para confirmar.</p>
+            <input value={resetConfirm} onChange={(e) => setResetConfirm(e.target.value)} placeholder="Escribe RESTAURAR" />
+            <button
+              className="btn danger"
+              disabled={busy || resetConfirm !== 'RESTAURAR'}
+              onClick={() => run(async () => {
+                await api('/api/admin/reset-seed', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirm: 'RESTAURAR' }) });
+                setResetConfirm('');
+                onReset?.();
+              }, 'Datos del piloto restaurados.')}
+            >
+              Restaurar datos de prueba
+            </button>
           </section>
         </div>
       )}
@@ -374,7 +535,11 @@ function ServiceEditor({ service, onSave }) {
       <label>Nombre<input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></label>
       <label>Descripción<textarea value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} /></label>
       <label>Precio MXN<input type="number" value={form.price_mxn} onChange={(e) => setForm({ ...form, price_mxn: e.target.value })} /></label>
-      <button className="btn" onClick={() => onSave({ name: form.name, description: form.description, price_mxn: Number(form.price_mxn), active: true })}>Guardar</button>
+      <label className="row">
+        <input type="checkbox" checked={Boolean(form.active)} onChange={(e) => setForm({ ...form, active: e.target.checked })} />
+        Activo en la app pública
+      </label>
+      <button className="btn" onClick={() => onSave({ name: form.name, description: form.description, price_mxn: Number(form.price_mxn), active: form.active })}>Guardar</button>
     </article>
   );
 }

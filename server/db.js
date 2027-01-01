@@ -227,6 +227,7 @@ function migrate() {
     CREATE INDEX IF NOT EXISTS idx_jobs_customer ON jobs(customer_id);
     CREATE INDEX IF NOT EXISTS idx_jobs_folio ON jobs(warranty_folio);
   `);
+  backfillJobFolios();
 }
 
 export function closeDb() {
@@ -258,6 +259,22 @@ export function warrantyFolio() {
     code += alphabet[Math.floor(Math.random() * alphabet.length)];
   }
   return `R24-GAR-${code}`;
+}
+
+export function uniqueWarrantyFolio() {
+  for (let attempt = 0; attempt < 24; attempt += 1) {
+    const folio = warrantyFolio();
+    const exists = db.prepare('SELECT id FROM jobs WHERE warranty_folio = ?').get(folio);
+    if (!exists) return folio;
+  }
+  return `R24-GAR-${Date.now().toString(36).toUpperCase().slice(-6)}`;
+}
+
+export function backfillJobFolios() {
+  const missing = db.prepare(`SELECT id FROM jobs WHERE warranty_folio IS NULL OR warranty_folio = ''`).all();
+  const update = db.prepare('UPDATE jobs SET warranty_folio = ? WHERE id = ?');
+  for (const row of missing) update.run(uniqueWarrantyFolio(), row.id);
+  return missing.length;
 }
 
 export function getSettings() {

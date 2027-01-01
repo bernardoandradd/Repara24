@@ -1,7 +1,9 @@
-import { useEffect, useState } from 'react';
-import { api, mxn, STATUS_LABEL } from './api.js';
-import MapView from './MapView.jsx';
+import { useEffect, useMemo, useState } from 'react';
+import { api, mapsUrl, mxn, PAYMENT_LABEL, STATUS_LABEL } from './api.js';
 import { LoadingState, useToast } from './Toast.jsx';
+
+const ACTIVE_JOB = ['accepted', 'en_route', 'on_site', 'awaiting_change_order'];
+const WAITING_JOB = ['completed'];
 
 export default function Plomero({ boot }) {
   const toast = useToast();
@@ -18,9 +20,11 @@ export default function Plomero({ boot }) {
   const [selected, setSelected] = useState(null);
   const [messages, setMessages] = useState([]);
   const [chatText, setChatText] = useState('');
+  const [chatOpen, setChatOpen] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [completion, setCompletion] = useState(null);
+  const [changeOpen, setChangeOpen] = useState(false);
   const [changeItems, setChangeItems] = useState([{ concept: '', amount_mxn: '' }]);
   const [changePhoto, setChangePhoto] = useState(null);
   const [stars, setStars] = useState(5);
@@ -29,6 +33,10 @@ export default function Plomero({ boot }) {
 
   const plumberId = session?.plumber?.id;
   const plumber = radar?.plumber || session?.plumber;
+  const activeJob = useMemo(
+    () => (radar?.active_jobs || []).find((job) => ACTIVE_JOB.includes(job.status)) || null,
+    [radar]
+  );
 
   async function loadSession() {
     const next = await api('/api/plumbers/session');
@@ -52,10 +60,11 @@ export default function Plomero({ boot }) {
       bio: me.bio || '',
       pin: '',
     });
-    if (selected?.id) {
-      const job = await api(`/api/jobs/${selected.id}?role=plumber`);
-      setSelected(job);
-      if (job.chat_unlocked) setMessages(await api(`/api/jobs/${job.id}/messages?role=plumber`));
+    const focused = selected?.id || (data.active_jobs || []).find((job) => ACTIVE_JOB.includes(job.status))?.id;
+    if (focused) {
+      const live = await api(`/api/jobs/${focused}/live?role=plumber`);
+      setSelected(live.job);
+      if (live.job.chat_unlocked) setMessages(await api(`/api/jobs/${live.job.id}/messages?role=plumber`));
     }
     if (tab === 'wallet') setWallet(await api(`/api/plumber/${plumberId}/wallet`));
   }
@@ -118,10 +127,10 @@ export default function Plomero({ boot }) {
   }
 
   async function openJob(id) {
-    const job = await api(`/api/jobs/${id}?role=plumber`);
-    setSelected(job);
+    const live = await api(`/api/jobs/${id}/live?role=plumber`);
+    setSelected(live.job);
     setTab('radar');
-    if (job.chat_unlocked) setMessages(await api(`/api/jobs/${id}/messages?role=plumber`));
+    if (live.job.chat_unlocked) setMessages(await api(`/api/jobs/${id}/messages?role=plumber`));
   }
 
   async function login(event) {
@@ -136,7 +145,7 @@ export default function Plomero({ boot }) {
       });
       setPin('');
       await loadSession();
-      toast.success('Listo, ya estás en ruta.');
+      toast.success('Sesión iniciada.');
     } catch (err) {
       setError(err.message);
       toast.error(err.message);
@@ -186,10 +195,10 @@ export default function Plomero({ boot }) {
 
   if (!session.authenticated) {
     return (
-      <main className="page">
+      <main className="page uber-page">
         <section className="login-card card stack">
           <p className="eyebrow">App del plomero</p>
-          <h1 className="display">{mode === 'login' ? 'Entra con tu PIN' : 'Regístrate en 1 minuto'}</h1>
+          <h1 className="display">{mode === 'login' ? 'Entra y ponte en línea' : 'Regístrate para recibir pedidos'}</h1>
           {mode === 'login' ? (
             <form className="stack" onSubmit={login}>
               <p className="muted">Usa el teléfono de tu perfil y tu PIN de 4 dígitos.</p>
@@ -200,12 +209,12 @@ export default function Plomero({ boot }) {
                 <input className="pin-input" value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 4))} inputMode="numeric" autoComplete="one-time-code" placeholder="••••" maxLength={4} />
               </label>
               {error ? <p className="error">{error}</p> : null}
-              <button className="btn block" disabled={busy}>{busy ? 'Entrando…' : 'Entrar'}</button>
+              <button className="btn block xl" disabled={busy}>{busy ? 'Entrando…' : 'Entrar'}</button>
               <button type="button" className="btn ghost block" onClick={() => { setMode('register'); setError(''); }}>Quiero registrarme</button>
             </form>
           ) : (
             <form className="stack" onSubmit={submitRegister}>
-              <p className="muted">Nombre, teléfono, PIN, CLABE e INE. El operador te verifica después.</p>
+              <p className="muted">Nombre, teléfono, PIN, CLABE e INE. El operador te verifica y después puedes aceptar trabajos.</p>
               <label>Nombre<input value={register.name} onChange={(e) => setRegister({ ...register, name: e.target.value })} /></label>
               <label>Teléfono<input value={register.phone} onChange={(e) => setRegister({ ...register, phone: e.target.value })} inputMode="tel" /></label>
               <label>PIN de 4 dígitos
@@ -216,8 +225,9 @@ export default function Plomero({ boot }) {
               <label>Presentación<textarea value={register.bio} onChange={(e) => setRegister({ ...register, bio: e.target.value })} /></label>
               <label className="btn ghost block file-pick">Foto de perfil<input type="file" accept="image/*" onChange={(e) => setRegister({ ...register, photo: e.target.files?.[0] || null })} /></label>
               <label className="btn ghost block file-pick">Foto de INE<input type="file" accept="image/*" onChange={(e) => setRegister({ ...register, ine: e.target.files?.[0] || null })} /></label>
+              {register.ine ? <p className="ok">{register.ine.name}</p> : null}
               {error ? <p className="error">{error}</p> : null}
-              <button className="btn block" disabled={busy}>{busy ? 'Enviando…' : 'Crear mi perfil'}</button>
+              <button className="btn block xl" disabled={busy}>{busy ? 'Enviando…' : 'Crear mi perfil'}</button>
               <button type="button" className="btn ghost block" onClick={() => { setMode('login'); setError(''); }}>Ya tengo PIN</button>
             </form>
           )}
@@ -228,30 +238,24 @@ export default function Plomero({ boot }) {
 
   if (!plumber) return <main className="page"><LoadingState label="Cargando perfil…" /></main>;
 
+  const focusedJob = selected && ACTIVE_JOB.includes(selected.status)
+    ? selected
+    : (!selected && tab === 'radar' ? activeJob : null);
+
   return (
-    <main className="page">
-      <section className="card stack">
+    <main className="page uber-page">
+      <section className="driver-top">
         <div className="spread">
           <div>
-            <p className="eyebrow">App del plomero</p>
-            <h1 className="display">En ruta</h1>
+            <p className="eyebrow">Plomero Repara24</p>
+            <strong>{plumber.name}</strong>
           </div>
           <button className="btn ghost" onClick={logout}>Salir</button>
         </div>
-        <div className="plumber-card">
-          <img src={plumber.photo_url} alt={plumber.name} />
-          <div>
-            <strong>{plumber.name}</strong>
-            <div className="small muted">{plumber.zone} · {plumber.rating_avg?.toFixed?.(1) || plumber.rating_avg} ★ · prioridad {Math.round(plumber.priority_score)}</div>
-            <span className={`badge ${plumber.verification === 'verified' ? 'ok' : 'warn'}`}>
-              {plumber.verification === 'verified' ? 'Verificado' : plumber.verification === 'pending' ? 'Pendiente de verificación' : 'Suspendido'}
-            </span>
-          </div>
-        </div>
         <div className="toggle">
           <div>
-            <strong>{plumber.online ? 'En línea' : 'Fuera de línea'}</strong>
-            <div className="small">Los servicios pagados solo llegan si estás en línea.</div>
+            <strong>{plumber.online ? 'En línea / Disponible' : 'Fuera de línea'}</strong>
+            <div className="small">{plumber.online ? 'Estás recibiendo pedidos cercanos.' : 'Ponte en línea para ver el radar.'}</div>
           </div>
           <button
             className={`switch ${plumber.online ? 'on' : ''}`}
@@ -270,7 +274,7 @@ export default function Plomero({ boot }) {
       </section>
 
       <div className="tabs">
-        <button className={tab === 'radar' ? 'active' : ''} onClick={() => setTab('radar')}>Radar</button>
+        <button className={tab === 'radar' ? 'active' : ''} onClick={() => { setTab('radar'); setSelected(null); }}>Radar</button>
         <button className={tab === 'wallet' ? 'active' : ''} onClick={() => setTab('wallet')}>Billetera</button>
         <button className={tab === 'perfil' ? 'active' : ''} onClick={() => setTab('perfil')}>Perfil</button>
       </div>
@@ -280,40 +284,145 @@ export default function Plomero({ boot }) {
       {plumber.verification !== 'verified' && (
         <section className="card">
           <h2>Tu perfil está en revisión</h2>
-          <p>El operador del piloto va a revisar tu INE y tu CLABE. Cuando te verifiquen podrás ponerte en línea y aceptar servicios.</p>
+          <p>El operador va a revisar tu INE y tu CLABE. Cuando te verifiquen podrás ponerte en línea y aceptar pedidos.</p>
         </section>
       )}
 
-      {tab === 'radar' && !selected && (
+      {tab === 'radar' && focusedJob && focusedJob.plumber?.id === plumber.id && ACTIVE_JOB.includes(focusedJob.status) ? (
+        <ActiveJob
+          job={focusedJob}
+          messages={messages}
+          chatText={chatText}
+          setChatText={setChatText}
+          chatOpen={chatOpen}
+          setChatOpen={setChatOpen}
+          completion={completion}
+          setCompletion={setCompletion}
+          changeOpen={changeOpen}
+          setChangeOpen={setChangeOpen}
+          changeItems={changeItems}
+          setChangeItems={setChangeItems}
+          changePhoto={changePhoto}
+          setChangePhoto={setChangePhoto}
+          stars={stars}
+          setStars={setStars}
+          comment={comment}
+          setComment={setComment}
+          busy={busy}
+          services={boot.services}
+          onStatus={(status) => run(async () => {
+            const form = new FormData();
+            form.append('status', status);
+            if (status === 'completed') {
+              if (!completion) throw new Error('Sube la foto del trabajo terminado.');
+              form.append('photo', completion);
+            }
+            const job = await api(`/api/jobs/${focusedJob.id}/status`, { method: 'POST', body: form });
+            setSelected(job);
+          })}
+          onSend={() => run(async () => {
+            await api(`/api/jobs/${focusedJob.id}/messages`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ role: 'plumber', body: chatText }),
+            });
+            setChatText('');
+            setMessages(await api(`/api/jobs/${focusedJob.id}/messages`));
+          })}
+          onChangeOrder={() => run(async () => {
+            const form = new FormData();
+            form.append('items', JSON.stringify(changeItems.map((item) => ({
+              concept: item.concept,
+              amount_mxn: Number(item.amount_mxn),
+              service_id: item.service_id || null,
+            }))));
+            if (changePhoto) form.append('photo', changePhoto);
+            const job = await api(`/api/jobs/${focusedJob.id}/change-orders`, { method: 'POST', body: form });
+            setSelected(job);
+            setChangeOpen(false);
+          })}
+          onReview={() => run(async () => {
+            const job = await api(`/api/jobs/${focusedJob.id}/reviews`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ role: 'plumber', stars, comment }),
+            });
+            setSelected(job);
+          })}
+        />
+      ) : null}
+
+      {tab === 'radar' && selected && WAITING_JOB.includes(selected.status) ? (
+        <section className="card stack">
+          <button className="btn ghost" onClick={() => setSelected(null)}>Volver al radar</button>
+          <h2>{selected.service_name}</h2>
+          <p>El trabajo ya se marcó como terminado. Espera a que el cliente confirme para liberar tu pago.</p>
+          <div className="payout">{mxn(selected.plumber_payout_mxn)}</div>
+        </section>
+      ) : null}
+
+      {tab === 'radar' && selected && selected.status === 'paid_searching' ? (
+        <section className="card stack offer-card">
+          <button className="btn ghost" onClick={() => setSelected(null)}>Volver al radar</button>
+          <p className="eyebrow">{selected.zone}</p>
+          <h2>{selected.service_name}</h2>
+          <div className="payout">{mxn(selected.plumber_payout_mxn)}</div>
+          <p className="small muted">Tu ganancia neta</p>
+          <p>{selected.problem_text}</p>
+          <p className="muted">{selected.schedule_window || 'Lo antes posible'} · {PAYMENT_LABEL[selected.payment_mode] || selected.payment_label}</p>
+          <div className="photos">{(selected.photos || []).map((photo) => <img key={photo.id} src={photo.url} alt="Foto del problema" />)}</div>
+          <button className="btn block xl" disabled={busy || !plumber.online} onClick={() => run(async () => {
+            const job = await api(`/api/jobs/${selected.id}/accept`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ plumber_id: plumberId }),
+            });
+            setSelected(job);
+          }, 'Trabajo aceptado.')}>Aceptar trabajo</button>
+        </section>
+      ) : null}
+
+      {tab === 'radar' && !focusedJob && !(selected && selected.status === 'paid_searching') && (
         <>
-          <MapView
-            height={320}
-            center={[plumber.lat, plumber.lng]}
-            marker={[plumber.lat, plumber.lng]}
-            radiusKm={plumber.radius_km}
-            markers={(radar?.open_jobs || []).map((job) => ({
-              id: job.id,
-              lat: job.lat,
-              lng: job.lng,
-              onClick: () => openJob(job.id),
-            }))}
-          />
-          <section className="card stack" style={{ marginTop: 12 }}>
-            <h2>Servicios cerca de ti</h2>
-            {(radar?.open_jobs || []).length === 0 ? <p className="muted">No hay servicios abiertos en tu radio ahora.</p> : null}
+          {(radar?.active_jobs || []).filter((job) => WAITING_JOB.includes(job.status)).map((job) => (
+            <button key={job.id} className="choice" onClick={() => openJob(job.id)}>
+              <div className="spread">
+                <strong>{job.service_name}</strong>
+                <span className="badge navy">{STATUS_LABEL[job.status]}</span>
+              </div>
+              <div className="small muted">Esperando a que el cliente confirme. Mientras tanto puedes seguir viendo el radar.</div>
+            </button>
+          ))}
+          <section className="stack">
+            <div className="spread">
+              <h2>Radar de pedidos</h2>
+              <span className="badge navy">{(radar?.open_jobs || []).length} cerca</span>
+            </div>
+            {(radar?.open_jobs || []).length === 0 ? <p className="muted">No hay pedidos abiertos en tu radio ahora. Esta lista se actualiza sola.</p> : null}
             {(radar?.open_jobs || []).map((job) => (
-              <button key={job.id} className="choice" onClick={() => openJob(job.id)}>
+              <article key={job.id} className="card radar-card">
                 <div className="spread">
-                  <strong>{job.service_name}</strong>
-                  <span className="badge">{mxn(job.plumber_payout_mxn)}</span>
+                  <div>
+                    <p className="eyebrow">{job.zone}</p>
+                    <h3>{job.service_name}</h3>
+                  </div>
+                  <div className="payout">{mxn(job.plumber_payout_mxn)}</div>
                 </div>
-                <div className="small muted">{job.zone} · {job.schedule_window} · pago neto para ti</div>
-              </button>
+                <p className="small muted">{job.schedule_window || 'Lo antes posible'} · {PAYMENT_LABEL[job.payment_mode] || job.payment_label || 'Pago protegido'}</p>
+                <button className="btn block xl" disabled={busy || !plumber.online} onClick={() => run(async () => {
+                  const accepted = await api(`/api/jobs/${job.id}/accept`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ plumber_id: plumberId }),
+                  });
+                  setSelected(accepted);
+                }, 'Trabajo aceptado.')}>Aceptar trabajo</button>
+              </article>
             ))}
           </section>
           <section className="card stack">
-            <h2>Mis trabajos</h2>
-            {(radar?.active_jobs || []).map((job) => (
+            <h2>Historial reciente</h2>
+            {(radar?.active_jobs || []).filter((job) => !ACTIVE_JOB.includes(job.status)).map((job) => (
               <button key={job.id} className="choice" onClick={() => openJob(job.id)}>
                 <div className="spread">
                   <strong>{job.service_name}</strong>
@@ -325,83 +434,16 @@ export default function Plomero({ boot }) {
         </>
       )}
 
-      {tab === 'radar' && selected && (
-        <JobOffer
-          job={selected}
-          plumber={plumber}
-          messages={messages}
-          chatText={chatText}
-          setChatText={setChatText}
-          completion={completion}
-          setCompletion={setCompletion}
-          changeItems={changeItems}
-          setChangeItems={setChangeItems}
-          changePhoto={changePhoto}
-          setChangePhoto={setChangePhoto}
-          stars={stars}
-          setStars={setStars}
-          comment={comment}
-          setComment={setComment}
-          busy={busy}
-          onBack={() => setSelected(null)}
-          onAccept={() => run(async () => {
-            const job = await api(`/api/jobs/${selected.id}/accept`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ plumber_id: plumberId }),
-            });
-            setSelected(job);
-          })}
-          onStatus={(status) => run(async () => {
-            const form = new FormData();
-            form.append('status', status);
-            if (status === 'completed') {
-              if (!completion) throw new Error('Sube la foto del trabajo terminado.');
-              form.append('photo', completion);
-            }
-            const job = await api(`/api/jobs/${selected.id}/status`, { method: 'POST', body: form });
-            setSelected(job);
-          })}
-          onSend={() => run(async () => {
-            await api(`/api/jobs/${selected.id}/messages`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ role: 'plumber', body: chatText }),
-            });
-            setChatText('');
-            setMessages(await api(`/api/jobs/${selected.id}/messages`));
-          })}
-          onChangeOrder={() => run(async () => {
-            const form = new FormData();
-            form.append('items', JSON.stringify(changeItems.map((item) => ({
-              concept: item.concept,
-              amount_mxn: Number(item.amount_mxn),
-              service_id: item.service_id || null,
-            }))));
-            if (changePhoto) form.append('photo', changePhoto);
-            const job = await api(`/api/jobs/${selected.id}/change-orders`, { method: 'POST', body: form });
-            setSelected(job);
-          })}
-          onReview={() => run(async () => {
-            const job = await api(`/api/jobs/${selected.id}/reviews`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ role: 'plumber', stars, comment }),
-            });
-            setSelected(job);
-          })}
-          services={boot.services}
-        />
-      )}
-
       {tab === 'wallet' && wallet && (
         <section className="stack">
           <div className="grid-2">
-            <article className="card"><p className="eyebrow">Saldo retenido</p><div className="price">{mxn(wallet.held_mxn)}</div><p className="small muted">En curso, hasta que el cliente confirme.</p></article>
-            <article className="card"><p className="eyebrow">Listo para SPEI</p><div className="price">{mxn(wallet.ready_mxn)}</div><p className="small muted">Saldo liberado. El operador lo deposita a tu CLABE.</p></article>
+            <article className="card"><p className="eyebrow">Ganado retenido</p><div className="price">{mxn(wallet.held_mxn)}</div><p className="small muted">En curso, hasta que el cliente confirme.</p></article>
+            <article className="card"><p className="eyebrow">SPEI pendiente</p><div className="price">{mxn(wallet.ready_mxn)}</div><p className="small muted">Saldo liberado. El operador lo deposita a tu CLABE.</p></article>
           </div>
+          <article className="card"><p className="eyebrow">Pagado</p><div className="price">{mxn(wallet.paid_mxn)}</div></article>
           <section className="card">
             <h2>Historial</h2>
+            {wallet.payouts.length === 0 ? <p className="muted">Todavía no hay pagos SPEI.</p> : null}
             {wallet.payouts.map((payout) => (
               <div key={payout.id} className="spread" style={{ padding: '8px 0', borderBottom: '1px solid #eadfce' }}>
                 <span>{mxn(payout.amount_mxn)}</span>
@@ -439,49 +481,55 @@ export default function Plomero({ boot }) {
   );
 }
 
-function JobOffer({
-  job, plumber, messages, chatText, setChatText, completion, setCompletion,
-  changeItems, setChangeItems, changePhoto, setChangePhoto, stars, setStars, comment, setComment,
-  busy, onBack, onAccept, onStatus, onSend, onChangeOrder, onReview, services,
+function ActiveJob({
+  job, messages, chatText, setChatText, chatOpen, setChatOpen, completion, setCompletion,
+  changeOpen, setChangeOpen, changeItems, setChangeItems, changePhoto, setChangePhoto,
+  stars, setStars, comment, setComment, busy, services, onStatus, onSend, onChangeOrder, onReview,
 }) {
-  const mine = job.plumber?.id === plumber.id;
   const plumberReview = job.reviews?.find((r) => r.from_role === 'plumber');
+  const nextCta = job.status === 'accepted'
+    ? { label: 'Voy en camino', status: 'en_route' }
+    : job.status === 'en_route'
+      ? { label: 'Ya llegué', status: 'on_site' }
+      : job.status === 'on_site'
+        ? { label: 'Subir foto de cierre y terminar', status: 'completed' }
+        : null;
 
   return (
-    <div className="stack">
-      <button className="btn ghost" onClick={onBack}>Volver al radar</button>
-      <section className="card stack">
-        <div className="spread">
-          <h2>{job.service_name || 'Servicio'}</h2>
-          <span className="badge">{STATUS_LABEL[job.status]}</span>
-        </div>
-        <p className="eyebrow">Zona aproximada</p>
-        <strong>{job.zone}</strong>
-        {job.address ? <p>{job.address}<br /><span className="muted">{job.address_refs}</span></p> : <p className="muted">La dirección exacta se abre cuando aceptas.</p>}
-        <MapView height={200} center={[job.lat, job.lng]} marker={[job.lat, job.lng]} />
-        <p>{job.problem_text}</p>
-        <p className="muted">{job.diagnostic?.summary}</p>
-        <div className="stack">
-          {(job.diagnostic?.answers || []).map((item) => (
-            <div key={item.question} className="small"><strong>{item.question}</strong><div>{item.answer}</div></div>
-          ))}
-        </div>
-        <div className="photos">{(job.photos || []).map((photo) => <img key={photo.id} src={photo.url} alt="Foto del problema" />)}</div>
-        <p>{job.schedule_date} · {job.schedule_window}</p>
-        <div className="price">{mxn(job.plumber_payout_mxn)}</div>
-        <p className="small muted">Pago neto para ti, ya descontada la comisión de la plataforma. El cliente pagó {mxn(job.total_mxn)}.</p>
-        {job.status === 'paid_searching' && (
-          <button className="btn block" disabled={busy || !plumber.online} onClick={onAccept}>Aceptar servicio</button>
-        )}
+    <div className="stack active-job">
+      <section className="live-hero">
+        <p className="eyebrow">Trabajo activo</p>
+        <h1>{STATUS_LABEL[job.status]}</h1>
+        <p>{job.service_name} · {job.zone}</p>
+        <div className="payout light">{mxn(job.plumber_payout_mxn)}</div>
       </section>
+      {nextCta ? (
+        <button className="btn block xl sticky-cta" disabled={busy} onClick={() => onStatus(nextCta.status)}>{nextCta.label}</button>
+      ) : null}
+      <div className="action-row">
+        <a className="btn secondary" href={mapsUrl(job)} target="_blank" rel="noreferrer">Abrir en Google Maps</a>
+        <button className="btn ghost" onClick={() => setChatOpen((value) => !value)}>Chat con cliente</button>
+        {['on_site', 'awaiting_change_order'].includes(job.status) ? (
+          <button className="btn ghost" onClick={() => setChangeOpen((value) => !value)}>Cotizar adicional</button>
+        ) : null}
+      </div>
+      {job.status === 'on_site' ? (
+        <label className="btn ghost block file-pick">
+          {completion ? completion.name : 'Foto del trabajo terminado'}
+          <input type="file" accept="image/*" capture="environment" onChange={(e) => setCompletion(e.target.files?.[0] || null)} />
+        </label>
+      ) : null}
+      <section className="card stack">
+        <strong>{job.address}</strong>
+        <p className="muted">{job.address_refs}</p>
+        <p>{job.problem_text}</p>
+        <div className="photos">{(job.photos || []).map((photo) => <img key={photo.id} src={photo.url} alt="Foto del servicio" />)}</div>
+      </section>
+      {job.status === 'awaiting_change_order' ? <p className="muted">Esperando a que el cliente apruebe el adicional.</p> : null}
 
-      {mine && job.status === 'accepted' && <button className="btn block" disabled={busy} onClick={() => onStatus('en_route')}>Voy en camino</button>}
-      {mine && job.status === 'en_route' && <button className="btn block" disabled={busy} onClick={() => onStatus('on_site')}>Ya llegué</button>}
-
-      {mine && ['on_site', 'awaiting_change_order'].includes(job.status) && (
+      {changeOpen && ['on_site', 'awaiting_change_order'].includes(job.status) ? (
         <section className="card stack">
-          <h3>Orden de adicional</h3>
-          <p className="small muted">Si hace falta pieza o trabajo extra, mándalo antes de hacerlo. El cliente lo aprueba y paga en la app.</p>
+          <h3>Cotizar adicional</h3>
           {changeItems.map((item, index) => (
             <div key={index} className="grid-2">
               <select
@@ -514,19 +562,11 @@ function JobOffer({
           <label className="btn ghost block file-pick">Foto del adicional<input type="file" accept="image/*" onChange={(e) => setChangePhoto(e.target.files?.[0] || null)} /></label>
           <button className="btn secondary block" disabled={busy} onClick={onChangeOrder}>Enviar adicional al cliente</button>
         </section>
-      )}
+      ) : null}
 
-      {mine && job.status === 'on_site' && (
+      {chatOpen && job.chat_unlocked ? (
         <section className="card stack">
-          <h3>Cerrar trabajo</h3>
-          <label className="btn ghost block file-pick">Foto del trabajo terminado<input type="file" accept="image/*" capture="environment" onChange={(e) => setCompletion(e.target.files?.[0] || null)} /></label>
-          <button className="btn block" disabled={busy} onClick={() => onStatus('completed')}>Marcar terminado</button>
-        </section>
-      )}
-
-      {mine && job.chat_unlocked && (
-        <section className="card stack">
-          <h3>Chat protegido</h3>
+          <h3>Chat con cliente</h3>
           <div className="chat">
             {messages.map((message) => (
               <div key={message.id} className={`bubble ${message.sender_role === 'plumber' ? 'me' : message.sender_role === 'system' ? 'system' : ''}`}>{message.body}</div>
@@ -537,16 +577,16 @@ function JobOffer({
             <button className="btn" disabled={busy} onClick={onSend}>Enviar</button>
           </div>
         </section>
-      )}
+      ) : null}
 
-      {mine && ['completed', 'released'].includes(job.status) && !plumberReview && (
+      {['completed', 'released'].includes(job.status) && !plumberReview ? (
         <section className="card stack">
           <h3>Califica al cliente</h3>
           <div className="stars">{[1, 2, 3, 4, 5].map((n) => <button key={n} className={n <= stars ? 'on' : ''} onClick={() => setStars(n)}>★</button>)}</div>
           <input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Comentario opcional" />
           <button className="btn block" disabled={busy} onClick={onReview}>Enviar calificación</button>
         </section>
-      )}
+      ) : null}
     </div>
   );
 }
