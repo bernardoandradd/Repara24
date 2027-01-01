@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { api, mapsUrl, mxn, PAYMENT_LABEL, STATUS_LABEL } from './api.js';
 import { LoadingState, useToast } from './Toast.jsx';
 
@@ -12,7 +13,7 @@ export default function Plomero({ boot }) {
   const [phone, setPhone] = useState('');
   const [pin, setPin] = useState('');
   const [register, setRegister] = useState({
-    name: '', phone: '', pin: '', clabe: '', zone: 'Zibatá', bio: '', ine: null, photo: null,
+    name: '', phone: '', pin: '', clabe: '', zone: 'Zibatá', bio: '', ine: null, photo: null, legalAccepted: false,
   });
   const [tab, setTab] = useState('radar');
   const [radar, setRadar] = useState(null);
@@ -160,6 +161,7 @@ export default function Plomero({ boot }) {
     setError('');
     try {
       if (!register.ine) throw new Error('Sube foto de tu INE.');
+      if (!register.legalAccepted) throw new Error('Debes aceptar los Términos para Plomeros Independientes, el Aviso de Privacidad y la obligación de Garantía de 30 días.');
       const form = new FormData();
       form.append('name', register.name);
       form.append('phone', register.phone);
@@ -171,6 +173,7 @@ export default function Plomero({ boot }) {
       form.append('lng', boot.map_center.lng);
       form.append('ine', register.ine);
       if (register.photo) form.append('photo', register.photo);
+      form.append('legal_accepted', 'true');
       await api('/api/plumber/register', { method: 'POST', body: form });
       await loadSession();
       toast.success('Registro enviado. El operador revisará tu INE y CLABE.');
@@ -226,8 +229,14 @@ export default function Plomero({ boot }) {
               <label className="btn ghost block file-pick">Foto de perfil<input type="file" accept="image/*" onChange={(e) => setRegister({ ...register, photo: e.target.files?.[0] || null })} /></label>
               <label className="btn ghost block file-pick">Foto de INE<input type="file" accept="image/*" onChange={(e) => setRegister({ ...register, ine: e.target.files?.[0] || null })} /></label>
               {register.ine ? <p className="ok">{register.ine.name}</p> : null}
+              <label className="legal-check">
+                <input type="checkbox" checked={register.legalAccepted} onChange={(e) => setRegister({ ...register, legalAccepted: e.target.checked })} />
+                <span>
+                  Acepto los <Link to="/terminos">Términos para Plomeros Independientes</Link>, el <Link to="/privacidad">Aviso de Privacidad</Link> y la obligación de <Link to="/garantia">Garantía de 30 días</Link>
+                </span>
+              </label>
               {error ? <p className="error">{error}</p> : null}
-              <button className="btn block xl" disabled={busy}>{busy ? 'Enviando…' : 'Crear mi perfil'}</button>
+              <button className="btn block xl" disabled={busy || !register.legalAccepted}>{busy ? 'Enviando…' : 'Crear mi perfil'}</button>
               <button type="button" className="btn ghost block" onClick={() => { setMode('login'); setError(''); }}>Ya tengo PIN</button>
             </form>
           )}

@@ -44,4 +44,6 @@ Sin llaves de Stripe o de IA, el piloto usa el pago demo y el motor local de dia
 
 Los documentos de identidad de los plomeros (INE) solo los ve el operador autenticado o el propio plomero.
 
+Los textos legales del piloto están en `/terminos`, `/privacidad` y `/garantia`. Pedir un servicio o registrarse como plomero exige aceptarlos. El bot de WhatsApp y su simulador en `/admin` se explican en `docs/WHATSAPP_BOT_SETUP.md`.
+
 Los datos de prueba se pueden restaurar desde Admin.

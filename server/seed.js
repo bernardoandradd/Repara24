@@ -48,6 +48,8 @@ function wipe() {
     DELETE FROM job_photos;
     DELETE FROM payouts;
     DELETE FROM omnichannel_leads;
+    DELETE FROM whatsapp_messages;
+    DELETE FROM whatsapp_sessions;
     DELETE FROM jobs;
     DELETE FROM sessions;
     DELETE FROM plumbers;

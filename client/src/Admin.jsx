@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, jobShareText, mxn, PAYMENT_LABEL, STATUS_LABEL, trackingUrl, whatsappShareUrl } from './api.js';
 import { LoadingState, useToast } from './Toast.jsx';
 
 const TABS = [
   ['live', 'Pedidos en vivo'],
   ['leads', 'Leads omnicanal'],
+  ['bot', 'Simulador Bot WhatsApp'],
   ['plumbers', 'Plomeros'],
   ['pay', 'Pagos y Respaldo'],
 ];
@@ -40,6 +41,11 @@ export default function Admin({ boot, onReset }) {
   const [convert, setConvert] = useState({});
   const [lastCreated, setLastCreated] = useState(null);
   const [showCatalog, setShowCatalog] = useState(false);
+  const [botPhone, setBotPhone] = useState('4425550166');
+  const [botText, setBotText] = useState('');
+  const [botPhoto, setBotPhoto] = useState(false);
+  const [botChat, setBotChat] = useState(null);
+  const botChatRef = useRef(null);
 
   async function loadSession() {
     const next = await api('/api/admin/session');
@@ -70,6 +76,12 @@ export default function Admin({ boot, onReset }) {
     const timer = setInterval(() => load().catch(() => {}), 4000);
     return () => clearInterval(timer);
   }, [session?.authenticated]);
+
+  useEffect(() => {
+    const box = botChatRef.current;
+    if (!box) return;
+    box.scrollTop = box.scrollHeight;
+  }, [botChat?.transcript?.length, tab]);
 
   async function login(event) {
     event.preventDefault();
@@ -390,6 +402,81 @@ export default function Admin({ boot, onReset }) {
                 </article>
               );
             })}
+          </section>
+        </div>
+      )}
+
+      {tab === 'bot' && (
+        <div className="stack">
+          <section className="card stack">
+            <h2>Simulador Bot WhatsApp</h2>
+            <p className="small muted">Escribe como si fueras el cliente. El bot usa la misma base, crea folios reales y publica el pedido en Pedidos en vivo y en el radar de /plomero. No hace falta SIM ni Meta para probarlo.</p>
+            <label>Teléfono del cliente
+              <input value={botPhone} onChange={(e) => setBotPhone(e.target.value)} inputMode="tel" />
+            </label>
+            <div className="wa-sim-chat" ref={botChatRef}>
+              {(botChat?.transcript || []).length === 0 ? <p className="muted">Escribe hola para empezar la conversación.</p> : null}
+              {(botChat?.transcript || []).map((item) => (
+                <div key={item.id} className={`bubble ${item.direction === 'in' ? 'me' : ''}`}>{item.body}</div>
+              ))}
+            </div>
+            {botChat?.session?.active_folio ? (
+              <p className="small">Folio activo: {botChat.session.active_folio} · {botChat.job?.status || botChat.session.step}</p>
+            ) : null}
+            {botChat?.tracking_url ? <p className="small muted track-url">{botChat.tracking_url}</p> : null}
+            <label className="legal-check">
+              <input type="checkbox" checked={botPhoto} onChange={(e) => setBotPhoto(e.target.checked)} />
+              <span>Adjuntar foto de prueba en este mensaje</span>
+            </label>
+            <div className="row">
+              <input
+                value={botText}
+                onChange={(e) => setBotText(e.target.value)}
+                placeholder="Ej. hola, se tapó mi lavabo, SI"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    document.getElementById('wa-sim-send')?.click();
+                  }
+                }}
+              />
+              <button
+                id="wa-sim-send"
+                className="btn"
+                disabled={busy}
+                onClick={() => run(async () => {
+                  const result = await api('/api/admin/whatsapp-simulator', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ phone: botPhone, text: botText, has_image: botPhoto }),
+                  });
+                  setBotChat(result);
+                  setBotText('');
+                  setBotPhoto(false);
+                })}
+              >
+                Enviar
+              </button>
+            </div>
+            <div className="row">
+              {['hola', 'estado', 'garantia', 'humano', 'cancelar'].map((command) => (
+                <button
+                  key={command}
+                  className="btn ghost"
+                  disabled={busy}
+                  onClick={() => run(async () => {
+                    const result = await api('/api/admin/whatsapp-simulator', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ phone: botPhone, text: command }),
+                    });
+                    setBotChat(result);
+                  })}
+                >
+                  {command}
+                </button>
+              ))}
+            </div>
           </section>
         </div>
       )}

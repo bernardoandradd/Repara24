@@ -184,6 +184,26 @@ db.exec(`
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS whatsapp_sessions (
+    phone TEXT PRIMARY KEY,
+    wa_id TEXT,
+    step TEXT NOT NULL DEFAULT 'idle',
+    draft_json TEXT NOT NULL DEFAULT '{}',
+    active_folio TEXT,
+    job_id TEXT,
+    escalated INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS whatsapp_messages (
+    id TEXT PRIMARY KEY,
+    phone TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    body TEXT,
+    created_at TEXT NOT NULL
+  );
 `);
 
 migrate();
@@ -197,6 +217,19 @@ function migrate() {
   if (!plumberCols.includes('pin_hash')) {
     db.exec('ALTER TABLE plumbers ADD COLUMN pin_hash TEXT');
   }
+  if (!plumberCols.includes('legal_accepted_at')) {
+    db.exec('ALTER TABLE plumbers ADD COLUMN legal_accepted_at TEXT');
+  }
+  if (!plumberCols.includes('legal_version')) {
+    db.exec('ALTER TABLE plumbers ADD COLUMN legal_version TEXT');
+  }
+  const customerCols = columnNames('customers');
+  if (!customerCols.includes('legal_accepted_at')) {
+    db.exec('ALTER TABLE customers ADD COLUMN legal_accepted_at TEXT');
+  }
+  if (!customerCols.includes('legal_version')) {
+    db.exec('ALTER TABLE customers ADD COLUMN legal_version TEXT');
+  }
   const jobCols = columnNames('jobs');
   if (!jobCols.includes('access_token_hash')) {
     db.exec('ALTER TABLE jobs ADD COLUMN access_token_hash TEXT');
@@ -206,6 +239,12 @@ function migrate() {
   }
   if (!jobCols.includes('cancel_reason')) {
     db.exec('ALTER TABLE jobs ADD COLUMN cancel_reason TEXT');
+  }
+  if (!jobCols.includes('legal_accepted_at')) {
+    db.exec('ALTER TABLE jobs ADD COLUMN legal_accepted_at TEXT');
+  }
+  if (!jobCols.includes('legal_version')) {
+    db.exec('ALTER TABLE jobs ADD COLUMN legal_version TEXT');
   }
   const sessionCols = columnNames('sessions');
   if (sessionCols.length && !sessionCols.includes('customer_id')) {
@@ -226,6 +265,25 @@ function migrate() {
     CREATE INDEX IF NOT EXISTS idx_sessions_customer ON sessions(customer_id);
     CREATE INDEX IF NOT EXISTS idx_jobs_customer ON jobs(customer_id);
     CREATE INDEX IF NOT EXISTS idx_jobs_folio ON jobs(warranty_folio);
+    CREATE TABLE IF NOT EXISTS whatsapp_sessions (
+      phone TEXT PRIMARY KEY,
+      wa_id TEXT,
+      step TEXT NOT NULL DEFAULT 'idle',
+      draft_json TEXT NOT NULL DEFAULT '{}',
+      active_folio TEXT,
+      job_id TEXT,
+      escalated INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS whatsapp_messages (
+      id TEXT PRIMARY KEY,
+      phone TEXT NOT NULL,
+      direction TEXT NOT NULL,
+      body TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_phone ON whatsapp_messages(phone, created_at);
   `);
   backfillJobFolios();
 }
@@ -348,6 +406,8 @@ export function publicPlumber(row, { includePrivate = false } = {}) {
     ine_url: row.ine_url,
     clabe: row.clabe,
     has_pin: Boolean(row.pin_hash),
+    legal_accepted_at: row.legal_accepted_at || null,
+    legal_version: row.legal_version || null,
   };
 }
 

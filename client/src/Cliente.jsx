@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   api,
   jobShareText,
@@ -47,6 +47,7 @@ export default function Cliente({ boot }) {
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [paymentMode, setPaymentMode] = useState('pilot_cash');
+  const [legalAccepted, setLegalAccepted] = useState(false);
   const [trackFolio, setTrackFolio] = useState(params.get('folio') || '');
   const [trackPhone, setTrackPhone] = useState('');
   const [showTrack, setShowTrack] = useState(Boolean(params.get('folio')));
@@ -161,6 +162,7 @@ export default function Cliente({ boot }) {
     setStep(0);
     setPhotoFile(null);
     setProblem('');
+    setLegalAccepted(false);
     setParams({});
   }
 
@@ -179,6 +181,7 @@ export default function Cliente({ boot }) {
   }
 
   async function submitBooking() {
+    if (!legalAccepted) throw new Error('Debes aceptar los Términos y Condiciones, el Aviso de Privacidad y la Política de Garantía de 30 días.');
     const zoneInfo = QUERETARO_ZONES.find((item) => item.name === zone) || QUERETARO_ZONES[0];
     const form = new FormData();
     form.append('service_id', selectedService.id);
@@ -192,6 +195,7 @@ export default function Cliente({ boot }) {
     form.append('customer_name', customerName.trim());
     form.append('customer_phone', customerPhone);
     form.append('payment_mode', paymentMode === 'card' ? (boot.stripe_enabled ? 'stripe' : 'demo') : paymentMode);
+    form.append('legal_accepted', 'true');
     const created = await api('/api/jobs/book', { method: 'POST', body: form });
     rememberToken(created.id, created.access_token);
     setJobToken(created.access_token || '');
@@ -313,7 +317,13 @@ export default function Cliente({ boot }) {
                 <div className="small muted">Pagas cuando el trabajo quede listo en tu domicilio.</div>
               </button>
             </div>
-            <button className="btn block xl" disabled={busy} onClick={() => run(submitBooking)}>
+            <label className="legal-check">
+              <input type="checkbox" checked={legalAccepted} onChange={(e) => setLegalAccepted(e.target.checked)} />
+              <span>
+                Acepto los <Link to="/terminos">Términos y Condiciones</Link>, el <Link to="/privacidad">Aviso de Privacidad</Link> y la <Link to="/garantia">Política de Garantía de 30 días</Link>
+              </span>
+            </label>
+            <button className="btn block xl" disabled={busy || !legalAccepted} onClick={() => run(submitBooking)}>
               {busy ? 'Buscando plomero…' : 'Pedir plomero ahora'}
             </button>
             <button className="btn ghost block" onClick={() => setStep(1)}>Atrás</button>
